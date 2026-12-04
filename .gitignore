@@ -1,0 +1,30 @@
+# Secrets & local runtime config (NEVER commit `.env`!)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime state, logs, live dashboard snapshots & local market data caches
+state/
+logs/
+data/
+reports/live_dashboard.md
+*.bak
+*.tmp
+*.log
+*.jsonl
+*.sqlite
+*.db
+
+# Python & IDE caches
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
