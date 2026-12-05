@@ -26,13 +26,16 @@ from ai_committee import (
     summarize_intel_events,
 )
 from binance_client import BinanceClient
-from config import BASE_DIR, DATA_3YR_DIR, INITIAL_CAPITAL_USDT, REPORTS_DIR, SLIPPAGE_RATE, SYMBOLS
+from config import BASE_DIR, DATA_3YR_DIR, DATA_DIR, INITIAL_CAPITAL_USDT, REPORTS_DIR, SLIPPAGE_RATE, SYMBOLS
 from env_loader import LIVE_CONFIRM_PHRASES, LOGS_DIR, RuntimeConfig, STATE_DIR, load_runtime_config
 from intel_monitor import IntelMonitor
 from macro_calendar import MacroCalendar
 from notifier import EmailNotifier
 from portfolio_v2 import FUTURES_TREND_UNIVERSE, RANGE_GRID_UNIVERSE, SPOT_CORE_UNIVERSE
-from risk_guardian import DEFAULT_WEIGHTS_V21, is_kill_switch_active, validate_committee_decision
+from risk_guardian import DEFAULT_WEIGHTS_V21, guard_committee_decision, is_kill_switch_active, validate_committee_decision
+from core.alpha_factors import DerivativesFactorCache
+from core.attribution import compute_ai_alpha_scorecard, compute_execution_microstructure
+from core.ws_feed import BinanceRealtimeFeed
 from shadow_arena import ShadowArena, V21PortfolioLedger, compute_market_snapshots, diagnose_4h_signals
 
 
@@ -109,11 +112,247 @@ def _resolve_symbol_atr(
     return abs(entry - stop) / div if stop > 0 and entry > 0 else 0.0
 
 
+def _format_deriv_hint(
+    sym: str,
+    live_snapshots: dict[str, dict[str, Any]] | None,
+    digest_coins: dict[str, Any],
+) -> str:
+    snap = (live_snapshots or {}).get(sym) or {}
+    df = snap.get("deriv_factor") if isinstance(snap.get("deriv_factor"), dict) else {}
+    dc = digest_coins.get(sym) if isinstance(digest_coins.get(sym), dict) else {}
+    g_ls = df.get("global_ls_ratio", dc.get("global_ls"))
+    t_ls = df.get("top_pos_ls_ratio", dc.get("top_pos_ls"))
+    oi_chg = df.get("oi_chg_pct", dc.get("oi_chg"))
+    sq = df.get("squeeze_risk", dc.get("squeeze_risk"))
+    parts: list[str] = []
+    if oi_chg is not None:
+        parts.append(f"4H OI {float(oi_chg):+.2f}%")
+    if t_ls is not None and g_ls is not None:
+        parts.append(f"大户持仓比 {float(t_ls):.2f} vs 散户人数比 {float(g_ls):.2f}")
+    elif g_ls is not None:
+        parts.append(f"散户多空人数比 {float(g_ls):.2f}")
+    if sq == "LONG_SQUEEZE_RISK":
+        parts.append("多头拥挤防爆预警")
+    elif sq == "SHORT_SQUEEZE_RISK":
+        parts.append("空头轧空预警")
+    return " · ".join(parts)
+
+
+def _build_open_position_logic(
+    sleeve: str,
+    sym: str,
+    pos: dict[str, Any],
+    *,
+    entry: float,
+    mark: float,
+    stop: float | None,
+    notional: float,
+    ledger: V21PortfolioLedger,
+    live_snapshots: dict[str, dict[str, Any]] | None,
+    digest_coins: dict[str, Any],
+) -> dict[str, Any]:
+    snap = (live_snapshots or {}).get(sym) or {}
+    dc = digest_coins.get(sym) if isinstance(digest_coins.get(sym), dict) else {}
+    side_int = int(pos.get("side", 1) or 1)
+    side_cn = "做多" if side_int == 1 else "做空"
+    entry_mode = str(pos.get("entry_mode") or "")
+    ema60 = snap.get("ema60", dc.get("ema60"))
+    r7 = pos.get("signal_ret7")
+    if r7 is None:
+        r7 = snap.get("ret_7d")
+        if r7 is None and dc.get("r7d") is not None:
+            r7 = float(dc["r7d"]) / 100.0
+    r14 = pos.get("signal_ret14")
+    if r14 is None:
+        r14 = snap.get("ret_14d")
+        if r14 is None and dc.get("r14d") is not None:
+            r14 = float(dc["r14d"]) / 100.0
+    adx = pos.get("signal_adx")
+    if adx is None:
+        adx = snap.get("adx", dc.get("adx"))
+    atr_pct = dc.get("atr_pct")
+    if atr_pct is None and snap.get("atr") and mark > 0:
+        atr_pct = (float(snap["atr"]) / mark) * 100.0
+    deriv_hint = _format_deriv_hint(sym, live_snapshots, digest_coins)
+
+    if sleeve == "RANGE_GRID" and entry_mode == "XS_LS_V2":
+        hb = int(pos.get("bars_held", 0) or 0)
+        mh = int(pos.get("xs_hold_bars", 18) or 18)
+        spread = float(pos.get("xs_spread", 0.0) or 0.0)
+        peer_sym = str(pos.get("xs_pair_with") or "")
+        peer_notional = 0.0
+        if not peer_sym:
+            for other_s, other_p in ledger.grid_positions.items():
+                if other_s != sym and other_p.get("entry_mode") == "XS_LS_V2":
+                    peer_sym = other_s
+                    break
+        if peer_sym and peer_sym in ledger.grid_positions:
+            op = ledger.grid_positions[peer_sym]
+            peer_px = float(((live_snapshots or {}).get(peer_sym) or {}).get("close", op.get("entry_price", 0.0)) or 0.0)
+            peer_notional = float(op.get("qty", 0.0)) * peer_px
+        leg_w = pos.get("xs_leg_weight")
+        if leg_w is None and (notional + peer_notional) > 0:
+            leg_w = notional / (notional + peer_notional)
+        rank_desc = "全池最强第 1 名（站上 EMA60）" if side_int == 1 else "全池最弱倒数第 1 名（跌破 EMA60）"
+        peer_desc = f"与{'空腿' if side_int == 1 else '多腿'} {peer_sym.replace('USDT', '')} 组成市场中性对冲配对" if peer_sym else "市场中性多强空弱配对"
+        spread_txt = f"（强弱得分差 {spread:.3f} ≥ 0.14 门槛）" if spread > 0 else ""
+        bullets = []
+        mom_parts = []
+        if ema60 is not None:
+            rel = ">" if mark >= float(ema60) else "<"
+            mom_parts.append(f"现价 {mark:.4g} {rel} EMA60 {float(ema60):.4g}")
+        if r7 is not None and r14 is not None:
+            mom_parts.append(f"7D {float(r7)*100:+.2f}% / 14D {float(r14)*100:+.2f}%")
+        if atr_pct is not None:
+            mom_parts.append(f"4H ATR波动 {float(atr_pct):.2f}%")
+        if mom_parts:
+            bullets.append("选币依据：" + " · ".join(mom_parts))
+        if leg_w is not None:
+            bullets.append(
+                f"波动率平价配仓：按 1/波动率 反比配权（当前占配对约 {float(leg_w)*100:.0f}%，名义 {notional:.1f}U），使高低波动双腿每日风险敞口平衡"
+            )
+        if deriv_hint:
+            bullets.append(f"衍生品情绪：{deriv_hint}")
+        bullets.append(
+            f"止损与出场：不设单腿小止盈以保持中性对冲；持满 {mh} 根 4H K线（{mh*4//24}天，当前 {hb}/{mh} 期）双腿统一轮动平仓，单腿挂币安 3.0×ATR 标记价硬止损"
+            + (f"（{stop:.4g}）" if stop else "")
+        )
+        return {
+            "strategy_name": f"XS_LS_V2 波动率中性配对（{'多强腿' if side_int == 1 else '空弱腿'}）",
+            "summary": f"在 10 币候选池按波动率调整 7D/14D 混合动量评为{rank_desc}，{peer_desc}{spread_txt}。",
+            "bullets": bullets,
+        }
+
+    if sleeve == "FUTURES_TREND":
+        is_wf = entry_mode == "WATERFALL_BREAKOUT"
+        mode_cn = "瀑布破位立刻追击 (WATERFALL_BREAKOUT)" if is_wf else "0.70×ATR 回调 Maker 限价成交"
+        bullets = []
+        sig_parts = []
+        if ema60 is not None:
+            sig_parts.append(f"EMA60 {float(ema60):.4g}")
+        if adx is not None and float(adx) > 0:
+            sig_parts.append(f"ADX {float(adx):.1f}（≥18 趋势确认）")
+        if r14 is not None:
+            sig_parts.append(f"14D 涨跌 {float(r14)*100:+.2f}%")
+        if sig_parts:
+            bullets.append("趋势触发：" + " · ".join(sig_parts))
+        if is_wf:
+            bullets.append("入场机制：价格突破 20 根 4H 极值且放量 ≥ 1.5x（且未触发挤仓护栏），绕过反弹挂单直接 Maker 优先追单防踏空")
+        else:
+            bullets.append("入场机制：顺势趋势成立后挂出 0.70×ATR 回调 Maker 限价单，博弈更优价格并已回踩成交")
+        if deriv_hint:
+            bullets.append(f"衍生品因子（±20% 选币加权）：{deriv_hint}")
+        tp1_txt = "已触发 TP1 半仓锁利并移至保本追踪" if pos.get("tp1_done") else "盈利达 +6.0×ATR 自动半仓止盈（TP1）并移至保本追踪"
+        bullets.append(
+            f"止损与止盈：交易所挂 3.2×ATR 标记价移动止损" + (f"（当前 {stop:.4g}）" if stop else "") + f"；{tp1_txt}；跌破/站回 EMA60 趋势反转或滞涨 36 期自动离场"
+        )
+        return {
+            "strategy_name": f"V2.3 合约趋势{side_cn} · {mode_cn}",
+            "summary": f"主趋势舱（65% 权重）识别到明确{side_cn}单边趋势，经波动率平价与相关性去重入选后入场。",
+            "bullets": bullets,
+        }
+
+    if sleeve == "SPOT_CORE":
+        bullets = [
+            "入场条件：价格站上 EMA60 与 EMA300 牛市双均线，且 14 日动量达标，现货无杠杆顺势持有",
+            f"移动保护：挂出 5.0×ATR 宽幅追踪止损（当前 {stop:.4g}）防止震荡洗盘，跌破 EMA60 且 EMA20 死叉时止盈离场" if stop else "移动保护：5.0×ATR 追踪止损 + 均线死叉离场",
+        ]
+        return {
+            "strategy_name": "现货趋势核心舱（DEFENSE_POOL）",
+            "summary": "牛市主升浪现货趋势仓位，零资金费率磨损，赚取中长线趋势收益。",
+            "bullets": bullets,
+        }
+
+    if sleeve == "FUNDING_ARB":
+        return {
+            "strategy_name": "期现资金费率套利（DELTA_NEUTRAL）",
+            "summary": "现货买入 + 永续等量做空锁定高正资金费率，剥离币价涨跌方向风险。",
+            "bullets": [
+                "入场条件：目标币种近 6 期年化资金费率显著高于 14%，启动零方向敞口吃费率模式",
+                "退出机制：当近 6 期年化费率回落至 4% 以下时自动双腿同步平仓",
+            ],
+        }
+
+    return {
+        "strategy_name": f"{sleeve} {side_cn}仓位",
+        "summary": f"按系统量化信号开立的{side_cn}持仓，受交易所硬止损与组合风控保护。",
+        "bullets": ([f"衍生品情绪：{deriv_hint}"] if deriv_hint else []),
+    }
+
+
+def _build_pending_order_logic(
+    sleeve: str,
+    sym: str,
+    po: dict[str, Any],
+    *,
+    limit_px: float,
+    mark: float,
+    stop_est: float,
+    atr_mult: float,
+    rem_sec: float,
+    live_snapshots: dict[str, dict[str, Any]] | None,
+    digest_coins: dict[str, Any],
+) -> dict[str, Any]:
+    snap = (live_snapshots or {}).get(sym) or {}
+    dc = digest_coins.get(sym) if isinstance(digest_coins.get(sym), dict) else {}
+    side_int = int(po.get("side", 1) or 1)
+    side_cn = "做多" if side_int == 1 else "做空"
+    sig_close = float(po.get("signal_close", limit_px) or limit_px)
+    sig_ema60 = po.get("signal_ema60", snap.get("ema60", dc.get("ema60")))
+    sig_score = po.get("signal_score")
+    adx = po.get("signal_adx") or snap.get("adx") or dc.get("adx")
+    r14 = po.get("signal_ret14")
+    if r14 is None:
+        r14 = snap.get("ret_14d")
+        if r14 is None and dc.get("r14d") is not None:
+            r14 = float(dc["r14d"]) / 100.0
+    deriv_hint = _format_deriv_hint(sym, live_snapshots, digest_coins)
+    rem_h = max(rem_sec / 3600.0, 0.0)
+
+    if sleeve == "FUTURES_TREND":
+        sig_parts = []
+        if sig_ema60 is not None:
+            rel = ">" if sig_close >= float(sig_ema60) else "<"
+            sig_parts.append(f"触发价 {sig_close:.4g} {rel} EMA60 {float(sig_ema60):.4g}")
+        if adx is not None and float(adx) > 0:
+            sig_parts.append(f"ADX {float(adx):.1f}（≥18）")
+        if r14 is not None:
+            sig_parts.append(f"14D {float(r14)*100:+.2f}%")
+        if sig_score is not None and float(sig_score) > 0:
+            sig_parts.append(f"综合得分 {float(sig_score):.3f}")
+        bullets = []
+        if sig_parts:
+            bullets.append("入选依据：" + " · ".join(sig_parts))
+        bullets.append(
+            f"为什么是挂单而非市价追单：未触发瀑布破位放量追单（或受挤仓护栏保护），按 {atr_mult:.2f}×ATR 挂被动{'回调' if side_int == 1 else '反弹'} Maker 限价单 @{limit_px:.4g}，省手续费并拿更好成本价"
+        )
+        bullets.append(
+            f"自动撤单防踏空：挂单剩余有效期 {rem_h:.1f}h；满 4h 后若现价跑离挂单超 2.0×ATR 或均线趋势反转，将自动撤单重算"
+        )
+        if deriv_hint:
+            bullets.append(f"衍生品因子（±20% 选币加权）：{deriv_hint}")
+        bullets.append(
+            f"成交后风控：立刻挂币安 3.2×ATR 标记价硬止损（预估 {stop_est:.4g}），盈利达 +6.0×ATR 半仓止盈（TP1）并移至保本追踪"
+        )
+        return {
+            "strategy_name": f"V2.3 合约趋势{side_cn} · {atr_mult:.2f}×ATR 回调限价挂单",
+            "summary": f"主趋势舱判定{sym.replace('USDT', '')}处于明确{side_cn}趋势并排入前 3 槽位，现挂被动限价单等待价格{'回踩' if side_int == 1 else '反抽'}成交。",
+            "bullets": bullets,
+        }
+
+    return {
+        "strategy_name": f"网格 Maker 限价{side_cn}挂单",
+        "summary": f"在 {limit_px:.4g} 挂出被动限价单等待成交（剩余 {rem_h:.1f}h）。",
+        "bullets": ([f"衍生品情绪：{deriv_hint}"] if deriv_hint else []),
+    }
+
+
 def _extract_open_positions(
     ledger: V21PortfolioLedger,
     prices: dict[str, float],
     live_snapshots: dict[str, dict[str, Any]] | None = None,
     digest_cache: dict[str, Any] | None = None,
+    include_entry_logic: bool = False,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     digest_coins = (digest_cache or {}).get("coins") or {}
@@ -139,7 +378,7 @@ def _extract_open_positions(
             est_tp_price = entry + 5.0 * cur_atr
             est_tp_label = "预计止盈启动"
             est_tp_dist_pct = ((est_tp_price - mark) / mark) * 100.0 if mark > 0 else 0.0
-        items.append({
+        item_spot = {
             "sleeve": "SPOT_CORE",
             "symbol": sym,
             "side": "LONG",
@@ -158,7 +397,13 @@ def _extract_open_positions(
             "unrealized_pct": round(unr_pct, 2),
             "dist_to_stop_pct": round(dist_stop, 2),
             "entry_fee": round(float(pos.get("entry_fee", 0.0)), 4),
-        })
+        }
+        if include_entry_logic:
+            item_spot["entry_logic"] = _build_open_position_logic(
+                "SPOT_CORE", sym, pos, entry=entry, mark=mark, stop=stop, notional=notional,
+                ledger=ledger, live_snapshots=live_snapshots, digest_coins=digest_coins,
+            )
+        items.append(item_spot)
 
     for bucket, pdict in (("FUTURES_TREND", ledger.fut_positions), ("RANGE_GRID", ledger.grid_positions)):
         for sym, pos in pdict.items():
@@ -176,7 +421,14 @@ def _extract_open_positions(
             else:
                 dist_stop = 0.0
             ema60_ref = (live_snapshots or {}).get(sym, {}).get("ema60")
-            if bucket == "RANGE_GRID" and tp is not None:
+            if bucket == "RANGE_GRID" and pos.get("entry_mode") == "XS_LS_V2":
+                hb = int(pos.get("bars_held", 0) or 0)
+                mh = int(pos.get("xs_hold_bars", 18) or 18)
+                est_tp_mode = "XS_REBAL"
+                est_tp_price = None
+                est_tp_label = f"中性配对轮动({hb}/{mh}期)"
+                est_tp_dist_pct = 0.0
+            elif bucket == "RANGE_GRID" and tp is not None and float(tp) > 0:
                 est_tp_mode = "FIXED_TP"
                 est_tp_price = float(tp)
                 est_tp_label = "目标止盈"
@@ -203,7 +455,7 @@ def _extract_open_positions(
                         if side_int == 1
                         else ((mark - est_tp_price) / mark) * 100.0
                     ) if mark > 0 else 0.0
-            items.append({
+            item_fg = {
                 "sleeve": bucket,
                 "symbol": sym,
                 "side": "LONG" if side_int == 1 else "SHORT",
@@ -224,14 +476,20 @@ def _extract_open_positions(
                 "unrealized_pct": round(unr_pct, 2),
                 "dist_to_stop_pct": round(dist_stop, 2),
                 "entry_fee": round(float(pos.get("entry_fee", 0.0)), 4),
-            })
+            }
+            if include_entry_logic:
+                item_fg["entry_logic"] = _build_open_position_logic(
+                    bucket, sym, pos, entry=entry, mark=mark, stop=stop, notional=notional,
+                    ledger=ledger, live_snapshots=live_snapshots, digest_coins=digest_coins,
+                )
+            items.append(item_fg)
 
     if ledger.arb_pos is not None:
         arb = ledger.arb_pos
         sym = arb["symbol"]
         mark = float(prices.get(sym, arb["spot_entry_price"]))
         qty = float(arb["qty"])
-        items.append({
+        item_arb = {
             "sleeve": "FUNDING_ARB",
             "symbol": sym,
             "side": "DELTA_NEUTRAL",
@@ -250,7 +508,13 @@ def _extract_open_positions(
             "unrealized_pct": 0.0,
             "dist_to_stop_pct": 100.0,
             "entry_fee": round(float(arb.get("entry_fee", 0.0)), 4),
-        })
+        }
+        if include_entry_logic:
+            item_arb["entry_logic"] = _build_open_position_logic(
+                "FUNDING_ARB", sym, arb, entry=float(arb["spot_entry_price"]), mark=mark, stop=None,
+                notional=qty * mark, ledger=ledger, live_snapshots=live_snapshots, digest_coins=digest_coins,
+            )
+        items.append(item_arb)
 
     return items
 
@@ -258,9 +522,13 @@ def _extract_open_positions(
 def _extract_pending_orders(
     ledger: V21PortfolioLedger,
     prices: dict[str, float],
+    live_snapshots: dict[str, dict[str, Any]] | None = None,
+    digest_cache: dict[str, Any] | None = None,
+    include_entry_logic: bool = False,
 ) -> list[dict[str, Any]]:
     now_ts = time.time()
     out: list[dict[str, Any]] = []
+    digest_coins = (digest_cache or {}).get("coins") or {}
     sources = (
         ("FUTURES_TREND", getattr(ledger, "pending_fut_orders", None) or {}),
         ("RANGE_GRID", getattr(ledger, "pending_grid_orders", None) or {}),
@@ -274,7 +542,9 @@ def _extract_pending_orders(
             notional = float(po.get("notional", qty * limit_px) or 0.0)
             gap_pct = (((limit_px / mark) - 1.0) * 100.0) if mark > 0 and limit_px > 0 else 0.0
             rem_sec = max(float(po.get("expires_at", 0.0) or 0.0) - now_ts, 0.0)
-            out.append({
+            stop_est = float(po.get("stop_price_est", 0.0) or 0.0)
+            atr_m = float(po.get("atr_mult", 1.5 if sleeve == "RANGE_GRID" else 0.70) or 0.70)
+            row = {
                 "sleeve": sleeve,
                 "symbol": sym,
                 "side": "LONG" if side == 1 else "SHORT",
@@ -285,14 +555,20 @@ def _extract_pending_orders(
                 "signal_close": float(po.get("signal_close", limit_px) or limit_px),
                 "mark_price": mark,
                 "gap_pct": round(gap_pct, 2),
-                "stop_price_est": float(po.get("stop_price_est", 0.0) or 0.0),
-                "atr_mult": float(po.get("atr_mult", 1.5 if sleeve == "RANGE_GRID" else 1.0) or 1.0),
+                "stop_price_est": stop_est,
+                "atr_mult": atr_m,
                 "remaining_sec": round(rem_sec, 0),
                 "expires_at": float(po.get("expires_at", 0.0) or 0.0),
                 "order_id": po.get("order_id"),
                 "order_status": str(po.get("order_status", "NEW")),
                 "entry_mode": str(po.get("entry_mode", "GRID_MAKER" if sleeve == "RANGE_GRID" else "ATR_PULLBACK")),
-            })
+            }
+            if include_entry_logic:
+                row["entry_logic"] = _build_pending_order_logic(
+                    sleeve, sym, po, limit_px=limit_px, mark=mark, stop_est=stop_est,
+                    atr_mult=atr_m, rem_sec=rem_sec, live_snapshots=live_snapshots, digest_coins=digest_coins,
+                )
+            out.append(row)
     return out
 
 
@@ -486,6 +762,8 @@ def build_dashboard_payload(
     binance_real_wallet: dict[str, Any] | None = None,
     stop_audit: dict[str, Any] | None = None,
     macro_calendar: dict[str, Any] | None = None,
+    ws_status: dict[str, Any] | None = None,
+    derivatives_factors: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble full JSON payload for the Wall Street live dashboard."""
     state = arena.state
@@ -503,10 +781,10 @@ def build_dashboard_payload(
     eq_b = gb.total_equity(price_snaps)
     eq_c = gc.total_equity(price_snaps)
 
-    open_c = _extract_open_positions(gc, live_prices, live_snapshots=live_snapshots, digest_cache=digest_cache)
-    open_b = _extract_open_positions(gb, live_prices, live_snapshots=live_snapshots, digest_cache=digest_cache)
-    pending_c = _extract_pending_orders(gc, live_prices)
-    pending_b = _extract_pending_orders(gb, live_prices)
+    open_c = _extract_open_positions(gc, live_prices, live_snapshots=live_snapshots, digest_cache=digest_cache, include_entry_logic=True)
+    open_b = _extract_open_positions(gb, live_prices, live_snapshots=live_snapshots, digest_cache=digest_cache, include_entry_logic=True)
+    pending_c = _extract_pending_orders(gc, live_prices, live_snapshots=live_snapshots, digest_cache=digest_cache, include_entry_logic=True)
+    pending_b = _extract_pending_orders(gb, live_prices, live_snapshots=live_snapshots, digest_cache=digest_cache, include_entry_logic=True)
 
     unr_c = sum(p["unrealized_pnl"] for p in open_c)
     unr_b = sum(p["unrealized_pnl"] for p in open_b)
@@ -516,8 +794,30 @@ def build_dashboard_payload(
     dd_c = ((eq_c - gc.risk_state.peak_equity) / gc.risk_state.peak_equity) * 100.0 if gc.risk_state.peak_equity > 0 else 0.0
     dd_b = ((eq_b - gb.risk_state.peak_equity) / gb.risk_state.peak_equity) * 100.0 if gb.risk_state.peak_equity > 0 else 0.0
 
-    decisions = _read_jsonl(arena.logs_dir / "decisions.jsonl", limit=120)
-    trades = _read_jsonl(arena.logs_dir / "trades.jsonl", limit=100)
+    decisions = _read_jsonl(arena.logs_dir / "decisions.jsonl", limit=500)
+    trades = _read_jsonl(arena.logs_dir / "trades.jsonl", limit=200)
+    ai_alpha_scorecard = compute_ai_alpha_scorecard(
+        decisions,
+        trades,
+        eq_b=eq_b,
+        eq_c=eq_c,
+        initial_capital=gc.initial_capital,
+        started_at_iso=str(state.get("started_at") or ""),
+        ai_cost_usd=gc.ai_cost_usd,
+        prompt_tokens=gc.prompt_tokens,
+        output_tokens=gc.output_tokens,
+        group_b_name=gb.name,
+        group_c_name=gc.name,
+        primary_model=cfg.gemini_model,
+    )
+    execution_microstructure = compute_execution_microstructure(
+        trades,
+        group_b_ledger=gb,
+        group_c_ledger=gc,
+        live_prices=live_prices,
+        group_c_name=gc.name,
+        ws_status=ws_status,
+    )
     persisted_eq = _read_jsonl(arena.logs_dir / "equity_history.jsonl", limit=2000)
     intel_rows = (intel_feed or {}).get("recent_events") or []
 
@@ -774,7 +1074,7 @@ def build_dashboard_payload(
                 "label": "现货防守 + 套利缓冲",
                 "equity": round(d_eq, 2),
                 "cash": round(gc.defense_cash, 2),
-                "target_pct": round(float(target_weights.get("DEFENSE_POOL", 0.10)) * 100.0, 1),
+                "target_pct": round(float(target_weights.get("DEFENSE_POOL", DEFAULT_WEIGHTS_V21["DEFENSE_POOL"])) * 100.0, 1),
                 "actual_pct": round((d_eq / eq_c) * 100.0, 1) if eq_c > 0 else 0.0,
             },
             {
@@ -782,15 +1082,15 @@ def build_dashboard_payload(
                 "label": "双向期货趋势引擎",
                 "equity": round(f_eq, 2),
                 "cash": round(gc.fut_cash, 2),
-                "target_pct": round(float(target_weights.get("FUTURES_TREND", 0.75)) * 100.0, 1),
+                "target_pct": round(float(target_weights.get("FUTURES_TREND", DEFAULT_WEIGHTS_V21["FUTURES_TREND"])) * 100.0, 1),
                 "actual_pct": round((f_eq / eq_c) * 100.0, 1) if eq_c > 0 else 0.0,
             },
             {
                 "name": "RANGE_GRID",
-                "label": "震荡均值回归网格",
+                "label": "市场中性多空配对 (XS L/S)",
                 "equity": round(g_eq, 2),
                 "cash": round(gc.grid_cash, 2),
-                "target_pct": round(float(target_weights.get("RANGE_GRID", 0.15)) * 100.0, 1),
+                "target_pct": round(float(target_weights.get("RANGE_GRID", DEFAULT_WEIGHTS_V21["RANGE_GRID"])) * 100.0, 1),
                 "actual_pct": round((g_eq / eq_c) * 100.0, 1) if eq_c > 0 else 0.0,
             },
         ],
@@ -809,6 +1109,10 @@ def build_dashboard_payload(
         "binance_real_wallet": binance_real_wallet or {"synced": False},
         "stop_audit": stop_audit or {"ts": "", "checked": 0, "repaired": [], "errors": [], "ok": True},
         "macro_calendar": macro_calendar or {"danger_active": False, "danger_event": None, "next_event": None, "next_3": [], "upcoming_7d": []},
+        "ai_alpha_scorecard": ai_alpha_scorecard,
+        "execution_microstructure": execution_microstructure,
+        "ws_feed": ws_status or {"enabled": False, "mode": "REST_FALLBACK", "connected": False, "msgs_received": 0},
+        "derivatives_factors": derivatives_factors or {},
     }
 
 
@@ -854,8 +1158,8 @@ class DashboardRuntime:
             get_prices=lambda: dict(self.live_prices),
             on_critical_event=self._on_critical_intel_event,
             poll_interval_sec=180.0,
-            ai_cooldown_sec=600.0,
-            global_ai_cooldown_sec=600.0,
+            ai_cooldown_sec=1800.0,
+            global_ai_cooldown_sec=1800.0,
             get_last_decision_ts=self._get_last_ai_decision_ts,
             on_ai_wakeup=(self._on_intel_gemini_wakeup if use_gemini_direct else None),
             enabled=not offline_smoke,
@@ -951,6 +1255,36 @@ class DashboardRuntime:
         self._gemini_busy = threading.Event()
         self._last_hourly_gemini_ts: float = self._get_last_ai_decision_ts()
         self._thread: threading.Thread | None = None
+        self.deriv_factors = DerivativesFactorCache(
+            ttl_sec=300.0,
+            history_dir=(None if offline_smoke else (DATA_DIR / "derivatives")),
+        )
+        self._deriv_refresh_busy = threading.Event()
+        self.ws_feed = BinanceRealtimeFeed(
+            SYMBOLS,
+            on_price_tick=self._on_ws_price_tick,
+            on_user_event=self._on_ws_user_event,
+            binance_client=(self.live_client if self.live_cfg.is_live_armed else None),
+            enable_user_stream=(not offline_smoke and self.live_cfg.is_live_armed),
+            enabled=(not offline_smoke),
+        )
+
+    def _on_ws_price_tick(self, symbol: str, mid_price: float, bid: float, ask: float) -> None:
+        """Update real-time quote map from Binance bookTicker WebSocket (millisecond latency)."""
+        now_ts = time.time()
+        with self.lock:
+            self.live_prices[symbol] = mid_price
+            self.last_tick_iso = datetime.now(timezone.utc).isoformat()
+            if symbol == "BTCUSDT" and mid_price > 0:
+                self.btc_window.append((now_ts, mid_price))
+                self.btc_window = [(t, p) for t, p in self.btc_window if now_ts - t <= 300]
+                if self.btc_window and self.btc_window[0][1] > 0:
+                    self.btc_5m_chg = (mid_price / self.btc_window[0][1]) - 1.0
+
+    def _on_ws_user_event(self, evt: dict[str, Any]) -> None:
+        """Wake reconciliation loop immediately when Binance pushes ORDER_TRADE_UPDATE."""
+        if evt.get("event_type") == "ORDER_TRADE_UPDATE" and evt.get("status") in ("FILLED", "PARTIALLY_FILLED", "CANCELED", "EXPIRED"):
+            self._wake_event.set()
 
     def _get_last_ai_decision_ts(self) -> float:
         """Return Unix timestamp of most recent non-RT AI committee decision across modes."""
@@ -1066,6 +1400,16 @@ class DashboardRuntime:
             funding[sym] = self.public_client.fetch_recent_funding(sym, limit=30)
         return closed_k, forming, funding
 
+    def _attach_deriv_factors(self, snaps: dict[str, dict[str, Any]] | None) -> None:
+        if not snaps:
+            return
+        df_map = self.deriv_factors.get_snapshot()
+        if not df_map:
+            return
+        for sym_k, sn_v in snaps.items():
+            if sym_k in df_map:
+                sn_v["deriv_factor"] = df_map[sym_k]
+
     def _build_live_4h_snapshots(self, prices: dict[str, float]) -> dict[str, dict[str, Any]] | None:
         if not self._closed_klines or len(self._closed_klines) < len(SYMBOLS):
             return None
@@ -1093,6 +1437,7 @@ class DashboardRuntime:
             return executed
 
         closed_snaps = compute_market_snapshots(self._closed_klines, self._funding_cache)
+        self._attach_deriv_factors(closed_snaps)
         now_ts = time.time()
         for mode in ("paper", "live"):
             with self.lock:
@@ -1160,13 +1505,21 @@ class DashboardRuntime:
         self,
         target_weights: dict[str, float],
         snaps: dict[str, dict[str, Any]],
+        force: bool = False,
     ) -> dict[str, Any] | None:
         if self.offline_smoke or not self.live_cfg.is_live_armed or self.live_client is None:
             return None
         arena = self.arenas["live"]
         gc: V21PortfolioLedger = arena.state["group_c"]
         try:
-            rec = gc.sync_live_wallet_split(target_weights, snaps, self.live_client)
+            rec = gc.sync_live_wallet_split(
+                target_weights,
+                snaps,
+                self.live_client,
+                min_interval_sec=1800.0,
+                deadband_pct=0.06,
+                force=force,
+            )
         except Exception as exc:
             self.notifier.notify_system_alert(
                 "live_transfer_error",
@@ -1204,7 +1557,11 @@ class DashboardRuntime:
             gc.enforce_pending_budget(val_dec.target_weights, snaps_for_rebalance, is_live, cli_m, filters)
         gc._rebalance_cash(val_dec.target_weights, snaps_for_rebalance)
         if is_live:
-            self._sync_live_wallets_locked(val_dec.target_weights, snaps_for_rebalance)
+            self._sync_live_wallets_locked(
+                val_dec.target_weights,
+                snaps_for_rebalance,
+                force=(val_dec.macro_override == "RISK_OFF"),
+            )
         if val_dec.macro_override == "RISK_OFF" and (gc.fut_positions or gc.grid_positions or gc.pending_fut_orders):
             if filters is None and is_live and cli_m is not None:
                 filters = cli_m.fetch_exchange_filters(SYMBOLS)
@@ -1458,6 +1815,22 @@ class DashboardRuntime:
 
             val_dec = validate_committee_decision(raw_dec)
             with self.lock:
+                primary_gc: V21PortfolioLedger = self.arenas[primary_mode].state["group_c"]
+                open_sides = [int(p.get("side", 0)) for p in primary_gc.fut_positions.values()] + [
+                    int(p.get("side", 0)) for p in primary_gc.grid_positions.values()
+                ]
+                trig_bias = str((trigger_event or {}).get("bias") or "")
+                trig_title_low = str((trigger_event or {}).get("title") or "").lower()
+                is_outage = any(k in trig_title_low for k in ("depeg", "insolv", "halt", "withdraw", "outage", "binance down"))
+                in_danger = bool(((intel_context.get("macro_calendar") or {}).get("in_danger_window")))
+                val_dec = guard_committee_decision(
+                    val_dec,
+                    open_position_sides=open_sides,
+                    prev_decision=self.arenas[primary_mode].state.get("last_decision"),
+                    trigger_bias=trig_bias,
+                    is_exchange_outage=is_outage,
+                    in_macro_danger_window=in_danger,
+                )
                 snaps_apply = dict(self.live_snapshots) if self.live_snapshots else snaps
                 target_modes = [
                     m for m in ("live", "paper")
@@ -1798,6 +2171,26 @@ class DashboardRuntime:
 
             if not self.offline_smoke:
                 self.check_and_run_auto_4h(cur_slot)
+                if not self._deriv_refresh_busy.is_set():
+                    def _bg_refresh_deriv() -> None:
+                        self._deriv_refresh_busy.set()
+                        try:
+                            snaps_for_deriv = self.live_snapshots or (
+                                compute_market_snapshots(self._closed_klines, self._funding_cache)
+                                if self._closed_klines and len(self._closed_klines) >= len(SYMBOLS)
+                                else None
+                            )
+                            self.deriv_factors.refresh_universe(
+                                self.public_client,
+                                SYMBOLS,
+                                snapshots=snaps_for_deriv,
+                            )
+                        except Exception:
+                            pass
+                        finally:
+                            self._deriv_refresh_busy.clear()
+
+                    threading.Thread(target=_bg_refresh_deriv, name="deriv-factors-bg", daemon=True).start()
 
             mode_errors: list[str] = []
             with self.lock:
@@ -1810,6 +2203,7 @@ class DashboardRuntime:
                 now_iso = datetime.now(timezone.utc).isoformat()
                 live_snaps = self._build_live_4h_snapshots(self.live_prices)
                 if live_snaps is not None:
+                    self._attach_deriv_factors(live_snaps)
                     self.live_snapshots = live_snaps
 
                 for mode in ("paper", "live"):
@@ -1990,10 +2384,12 @@ class DashboardRuntime:
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
         self.intel_monitor.start()
+        self.ws_feed.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        self.ws_feed.stop()
         self.intel_monitor.stop()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
@@ -2033,6 +2429,8 @@ class DashboardRuntime:
                 binance_real_wallet=(dict(self.binance_real_wallet) if mode == "live" else {"synced": False}),
                 stop_audit=(dict(self.last_stop_audit) if mode == "live" else {"ts": "", "checked": 0, "repaired": [], "errors": [], "ok": True}),
                 macro_calendar=macro_payload,
+                ws_status=self.ws_feed.get_status(),
+                derivatives_factors=self.deriv_factors.get_snapshot(),
             )
 
     def control_engine(self, mode: str, action: str, confirm: str = "") -> tuple[bool, dict[str, Any]]:
@@ -2101,6 +2499,7 @@ class DashboardRuntime:
                     k_by_s[sym] = [k for k in raw_k if int(k["close_time"]) <= now_ms][-320:]
                     f_by_s[sym] = self.public_client.fetch_recent_funding(sym, limit=30)
             snaps = compute_market_snapshots(k_by_s, f_by_s)
+            self._attach_deriv_factors(snaps)
         except Exception as exc:
             return False, {"error": f"拉取 4H K 线失败: {exc}"}
 

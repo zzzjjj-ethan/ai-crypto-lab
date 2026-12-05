@@ -9,9 +9,9 @@ from typing import Any
 from config import PERP_MIN_NOTIONAL, SPOT_MIN_NOTIONAL, SYMBOLS
 
 DEFAULT_WEIGHTS_V21 = {
-    "DEFENSE_POOL": 0.10,
-    "FUTURES_TREND": 0.75,
-    "RANGE_GRID": 0.15,
+    "DEFENSE_POOL": 0.15,
+    "FUTURES_TREND": 0.65,
+    "RANGE_GRID": 0.20,
 }
 MAX_SINGLE_ORDER_USDT = 70.0
 MAX_GROSS_FUTURES_LEVERAGE = 1.60
@@ -178,11 +178,19 @@ def check_order_guard(
     current_gross_fut_notional: float,
     bot_equity: float,
     capital_cap_usdt: float = 140.0,
+    *,
+    allow_compounding: bool = True,
 ) -> OrderGuardResult:
-    """Verify order notional, Binance MIN_NOTIONAL, and 1.5x gross futures leverage cap."""
+    """Verify order notional, Binance MIN_NOTIONAL, and 1.60x gross futures leverage cap.
+
+    When `allow_compounding=True`, profits automatically scale `effective_eq` so position limits
+    compound with bot equity (matching 3-year backtest parity) while still enforcing strict
+    leverage (1.60x) and single-order (50%) caps.
+    """
     if notional_usdt <= 0:
         return OrderGuardResult(False, "Non-positive notional")
-    max_single = max(MAX_SINGLE_ORDER_USDT, capital_cap_usdt * 0.50)
+    effective_eq = max(bot_equity, 0.0) if allow_compounding else min(bot_equity, capital_cap_usdt)
+    max_single = max(MAX_SINGLE_ORDER_USDT, effective_eq * 0.50)
     if notional_usdt > max_single + 1e-6:
         return OrderGuardResult(False, f"Order {notional_usdt:.2f} > max single order {max_single:.2f}")
 
@@ -194,17 +202,111 @@ def check_order_guard(
         min_not = PERP_MIN_NOTIONAL.get(symbol, 10.0)
         if notional_usdt < min_not:
             return OrderGuardResult(False, f"Futures notional {notional_usdt:.2f} < min {min_not:.2f}")
-        effective_eq = min(bot_equity, capital_cap_usdt)
         max_gross = effective_eq * MAX_GROSS_FUTURES_LEVERAGE
         if current_gross_fut_notional + notional_usdt > max_gross + 1e-6:
             return OrderGuardResult(
                 False,
-                f"Futures gross {current_gross_fut_notional + notional_usdt:.2f} > 1.5x cap {max_gross:.2f}",
+                f"Futures gross {current_gross_fut_notional + notional_usdt:.2f} > {MAX_GROSS_FUTURES_LEVERAGE:.2f}x cap {max_gross:.2f}",
             )
     else:
         return OrderGuardResult(False, f"Unknown market '{market}'")
 
     return OrderGuardResult(True, "OK")
+
+
+def guard_committee_decision(
+    val_dec: ValidatedDecision,
+    *,
+    open_position_sides: list[int] | None = None,
+    prev_decision: dict[str, Any] | None = None,
+    trigger_bias: str = "",
+    is_exchange_outage: bool = False,
+    in_macro_danger_window: bool = False,
+    weight_hysteresis_threshold: float = 0.10,
+) -> ValidatedDecision:
+    """Apply hard directional anti-false-flatten, confidence gate, and weight hysteresis guards.
+
+    Prevents low-confidence/noisy AI decisions from:
+      1. Force-flattening trend-aligned SHORTs on BEARISH headlines (or LONGs on BULLISH headlines).
+      2. Triggering emergency RISK_OFF flatten below 0.75 confidence when no outage exists.
+      3. Causing excessive weight churn / wallet transfer ping-pong on minor (<10%) tweaks.
+      4. Over-slashing FUTURES_TREND into DEFENSIVE on low-confidence noise outside macro danger windows.
+    """
+    notes = list(val_dec.clamped_notes)
+    override = val_dec.macro_override
+    weights = dict(val_dec.target_weights)
+    sides = [int(s) for s in (open_position_sides or []) if int(s) != 0]
+    bias_u = str(trigger_bias or "").upper().strip()
+    prev_override = str((prev_decision or {}).get("macro_override") or "NONE").upper().strip()
+    prev_weights_raw = (prev_decision or {}).get("weights")
+    prev_weights = (
+        {
+            "DEFENSE_POOL": float(prev_weights_raw.get("DEFENSE_POOL", DEFAULT_WEIGHTS_V21["DEFENSE_POOL"])),
+            "FUTURES_TREND": float(prev_weights_raw.get("FUTURES_TREND", DEFAULT_WEIGHTS_V21["FUTURES_TREND"])),
+            "RANGE_GRID": float(prev_weights_raw.get("RANGE_GRID", DEFAULT_WEIGHTS_V21["RANGE_GRID"])),
+        }
+        if isinstance(prev_weights_raw, dict) and prev_weights_raw
+        else None
+    )
+    restore_weights = (
+        dict(prev_weights)
+        if (prev_weights is not None and prev_override == "NONE" and prev_weights.get("FUTURES_TREND", 0.0) >= 0.40)
+        else dict(DEFAULT_WEIGHTS_V21)
+    )
+
+    # 1. Hard directional anti-false-flatten guard for RISK_OFF
+    if override == "RISK_OFF" and not is_exchange_outage:
+        all_short = bool(sides) and all(s < 0 for s in sides)
+        all_long = bool(sides) and all(s > 0 for s in sides)
+        if bias_u == "BEARISH" and all_short:
+            override = "NONE"
+            weights = dict(restore_weights)
+            notes.append("HardGuard: BEARISH 利空与当前空头持仓顺势，拦截 RISK_OFF 误平仓")
+        elif bias_u == "BULLISH" and all_long:
+            override = "NONE"
+            weights = dict(restore_weights)
+            notes.append("HardGuard: BULLISH 利多与当前多头持仓顺势，拦截 RISK_OFF 误平仓")
+        elif sides and val_dec.confidence < 0.75:
+            override = "DEFENSIVE"
+            weights = {"DEFENSE_POOL": 0.55, "FUTURES_TREND": 0.25, "RANGE_GRID": 0.20}
+            notes.append(f"HardGuard: RISK_OFF 置信度过低 ({val_dec.confidence:.2f} < 0.75)，降级为 DEFENSIVE 不强平持仓")
+
+    # 2. Anti-over-defensive guard on low-confidence noise outside macro danger window
+    elif (
+        override == "DEFENSIVE"
+        and prev_override == "NONE"
+        and not in_macro_danger_window
+        and not is_exchange_outage
+        and val_dec.confidence < 0.65
+    ):
+        override = "NONE"
+        weights = dict(restore_weights)
+        notes.append(f"HardGuard: 低置信度 ({val_dec.confidence:.2f} < 0.65) 非宏观窗口 DEFENSIVE 降噪拦截，保持原权重")
+
+    # 3. Weight hysteresis (anti-churn deadband)
+    if (
+        prev_weights is not None
+        and override == prev_override
+        and override != "RISK_OFF"
+        and weight_hysteresis_threshold > 0.0
+    ):
+        max_dw = max(
+            abs(weights.get(k, 0.0) - prev_weights.get(k, 0.0))
+            for k in ("DEFENSE_POOL", "FUTURES_TREND", "RANGE_GRID")
+        )
+        if 1e-6 < max_dw < (weight_hysteresis_threshold - 1e-6):
+            weights = dict(prev_weights)
+            notes.append(f"Hysteresis: 权重变动幅度 {max_dw*100:.1f}% < {weight_hysteresis_threshold*100:.0f}% 死区，维持上期权重防抖")
+
+    return ValidatedDecision(
+        regime_assessment=val_dec.regime_assessment,
+        macro_override=override,
+        target_weights=weights,
+        blacklist=list(val_dec.blacklist),
+        confidence=val_dec.confidence,
+        reasoning_summary=val_dec.reasoning_summary,
+        clamped_notes=notes,
+    )
 
 
 def is_kill_switch_active(state_dir: Path) -> bool:

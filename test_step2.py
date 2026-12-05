@@ -1423,14 +1423,14 @@ class Step2Tests(unittest.TestCase):
         from intel_monitor import IntelMonitor
         from macro_calendar import MacroCalendar
 
-        now = datetime(2026, 12, 9, 17, 30, tzinfo=timezone.utc)  # 90 mins before FOMC 19:00 UTC
+        now = datetime(2026, 12, 9, 18, 30, tzinfo=timezone.utc)  # 30 mins before FOMC 19:00 UTC (inside 60m window)
         cal = MacroCalendar(enable_live_fetch=False)
         status = cal.get_status_payload(now_utc=now)
         self.assertTrue(status["danger_active"])
         self.assertEqual(status["danger_event"]["kind"], "FOMC")
 
-        # Point check_pre_event_alerts at an event 60m away from current UTC time
-        soon_iso = (datetime.now(timezone.utc) + __import__("datetime").timedelta(minutes=60)).isoformat()
+        # Point check_pre_event_alerts at an event 45m away from current UTC time
+        soon_iso = (datetime.now(timezone.utc) + __import__("datetime").timedelta(minutes=45)).isoformat()
         cal_soon = MacroCalendar(
             enable_live_fetch=False,
             custom_events=[{"kind": "CPI", "name_cn": "美国 CPI 通胀数据", "name_en": "US CPI", "ts_utc": soon_iso}],
@@ -2115,7 +2115,7 @@ class Step2Tests(unittest.TestCase):
             tdir = Path(tmp)
             default_cfg = load_runtime_config(tdir / "nonexistent.env")
             self.assertEqual(default_cfg.fut_entry_mode, "atr_pullback")
-            self.assertAlmostEqual(default_cfg.fut_pullback_atr_mult, 1.0, places=5)
+            self.assertAlmostEqual(default_cfg.fut_pullback_atr_mult, 0.70, places=5)
             self.assertAlmostEqual(default_cfg.fut_pullback_ttl_sec, 86400.0, places=1)
 
             arena = ShadowArena(
@@ -2295,7 +2295,7 @@ class Step2Tests(unittest.TestCase):
         from portfolio_v2 import SPOT_CORE_UNIVERSE
         from risk_guardian import DEFAULT_WEIGHTS_V21
 
-        self.assertEqual(DEFAULT_WEIGHTS_V21, {"DEFENSE_POOL": 0.10, "FUTURES_TREND": 0.75, "RANGE_GRID": 0.15})
+        self.assertEqual(DEFAULT_WEIGHTS_V21, {"DEFENSE_POOL": 0.15, "FUTURES_TREND": 0.65, "RANGE_GRID": 0.20})
         self.assertIn("SOLUSDT", SPOT_CORE_UNIVERSE)
 
         # Verify 3-slot Futures concurrency + SOLUSDT Spot entry when ema60 < ema120 (SLOW_E300 skips ema120 choke)
@@ -2483,8 +2483,11 @@ class Step2Tests(unittest.TestCase):
             for s in SYMBOLS
         }
         snaps["SOLUSDT"].update({"close": 96.0, "ema20": 100.0, "ema300": 98.0, "rsi": 25.0, "atr": 2.0, "adx": 15.0})
+        from unittest.mock import patch
+        import shadow_arena as _sa
         dec = validate_committee_decision(CommitteeDecision(target_weights={"DEFENSE_POOL": 0.10, "FUTURES_TREND": 0.75, "RANGE_GRID": 0.15}))
-        diag = diagnose_4h_signals(snaps, ledger, dec)
+        with patch.object(_sa, "GRID_CLASSIC_ENABLED", True):
+            diag = diagnose_4h_signals(snaps, ledger, dec)
         self.assertTrue(any(e[0] == "RANGE_GRID" and e[1] == "SOLUSDT" and e[2] == 1 for e in diag["entries"]))
 
         t0 = 1_760_000_000.0
@@ -2737,22 +2740,23 @@ class Step2Tests(unittest.TestCase):
             cli = BinanceClient(cfg, transport=mock_transport)
             prices = {s: float(snaps[s]["close"]) for s in SYMBOLS}
             tracker: dict = {"streaks": {}, "cooldowns": {}}
-            for i in range(3):
-                r = arena.watch_tick(prices, cfg, client=cli, write_dashboard=False, live_snapshots=snaps, rt_tracker=tracker, confirm_ticks=3, now_ts=t_now + i * 10.0)
-
-            self.assertIn("XLMUSDT", gc.pending_fut_orders)
-            self.assertNotIn("ZECUSDT", gc.pending_fut_orders)
-            self.assertEqual(len(gc.pending_fut_orders), 3)
-            self.assertFalse(any(m == "DELETE" and "/fapi/v1/order" in u for m, u, _ in calls))
-            self.assertFalse(any(m == "POST" and "/fapi/v1/order" in u and "ZECUSDT" in b for m, u, b in calls))
-
-            # Explicit opt-in still obeys anti-churn guards and replaces stale furthest order
-            with patch.object(shadow_arena, "FUTURES_PREEMPT_ENABLED", True):
-                self.assertIsNone(gc._find_preemptable_pending_fut(snaps, "ZECUSDT", 0.10, now_ts=t_now))
-                self.assertEqual(gc._find_preemptable_pending_fut(snaps, "ZECUSDT", 0.30, now_ts=t_now), "XLMUSDT")
-                tracker2: dict = {"streaks": {}, "cooldowns": {}}
+            with patch.object(shadow_arena, "FUTURES_DRIFT_CANCEL_ATR", 0.0):
                 for i in range(3):
-                    r = arena.watch_tick(prices, cfg, client=cli, write_dashboard=False, live_snapshots=snaps, rt_tracker=tracker2, confirm_ticks=3, now_ts=t_now + 60.0 + i * 10.0)
+                    r = arena.watch_tick(prices, cfg, client=cli, write_dashboard=False, live_snapshots=snaps, rt_tracker=tracker, confirm_ticks=3, now_ts=t_now + i * 10.0)
+
+                self.assertIn("XLMUSDT", gc.pending_fut_orders)
+                self.assertNotIn("ZECUSDT", gc.pending_fut_orders)
+                self.assertEqual(len(gc.pending_fut_orders), 3)
+                self.assertFalse(any(m == "DELETE" and "/fapi/v1/order" in u for m, u, _ in calls))
+                self.assertFalse(any(m == "POST" and "/fapi/v1/order" in u and "ZECUSDT" in b for m, u, b in calls))
+
+                # Explicit opt-in still obeys anti-churn guards and replaces stale furthest order
+                with patch.object(shadow_arena, "FUTURES_PREEMPT_ENABLED", True):
+                    self.assertIsNone(gc._find_preemptable_pending_fut(snaps, "ZECUSDT", 0.10, now_ts=t_now))
+                    self.assertEqual(gc._find_preemptable_pending_fut(snaps, "ZECUSDT", 0.30, now_ts=t_now), "XLMUSDT")
+                    tracker2: dict = {"streaks": {}, "cooldowns": {}}
+                    for i in range(3):
+                        r = arena.watch_tick(prices, cfg, client=cli, write_dashboard=False, live_snapshots=snaps, rt_tracker=tracker2, confirm_ticks=3, now_ts=t_now + 60.0 + i * 10.0)
 
             self.assertNotIn("XLMUSDT", gc.pending_fut_orders)
             self.assertIn("AVAXUSDT", gc.pending_fut_orders)
@@ -2988,12 +2992,12 @@ class Step2Tests(unittest.TestCase):
         self.assertEqual(ledger.pending_fut_orders, {})
         self.assertAlmostEqual(ledger.fut_cash, 50.0, places=2)
 
-        # Case 2: $100 -> $50 Futures target (max_open=$100) with 3x $45=$135 pending -> trims furthest until <=$100, and _rebalance_cash reserves margin
+        # Case 2: $100 -> $50 Futures target (1.65x max_open=$82.50) with 3x $40=$120 pending -> trims furthest until <=$82.50
         ledger2 = V21PortfolioLedger(name="Cut2", initial_capital=200.0, defense_cash=70.0, fut_cash=100.0, grid_cash=30.0)
         ledger2.pending_fut_orders = {
-            "BNBUSDT": {"symbol": "BNBUSDT", "side": -1, "qty": 0.085, "notional": 45.0, "limit_price": 530.0, "signal_atr": 10.0},  # 3.0 ATR away
-            "AVAXUSDT": {"symbol": "AVAXUSDT", "side": -1, "qty": 4.4, "notional": 45.0, "limit_price": 10.2, "signal_atr": 0.2},   # 1.0 ATR away
-            "XLMUSDT": {"symbol": "XLMUSDT", "side": -1, "qty": 360.0, "notional": 45.0, "limit_price": 0.123, "signal_atr": 0.002}, # 1.5 ATR away
+            "BNBUSDT": {"symbol": "BNBUSDT", "side": -1, "qty": 0.08, "notional": 40.0, "limit_price": 530.0, "signal_atr": 10.0},  # 3.0 ATR away
+            "AVAXUSDT": {"symbol": "AVAXUSDT", "side": -1, "qty": 4.0, "notional": 40.0, "limit_price": 10.2, "signal_atr": 0.2},   # 1.0 ATR away
+            "XLMUSDT": {"symbol": "XLMUSDT", "side": -1, "qty": 325.0, "notional": 40.0, "limit_price": 0.123, "signal_atr": 0.002}, # 1.5 ATR away
         }
         evs2 = ledger2.enforce_pending_budget(new_w, snaps, False, None, None)
         ledger2._rebalance_cash(new_w, snaps)

@@ -246,6 +246,103 @@ class BacktestEngineTests(unittest.TestCase):
         self.assertGreater(only_ada.total_trades, 0)
         self.assertTrue(all(t.symbol == "ADAUSDT" for t in only_ada.trades))
 
+    def test_v2_causal_no_crystal_ball_limit_cancel_or_same_bar_phantom_tp(self) -> None:
+        """Adversarial zero-lookahead tests for Futures Option-A and Grid Maker limit fills."""
+        from portfolio_v2 import (
+            _FuturesTrendSleeve,
+            _PendingFutOrder,
+            _PendingGridOrder,
+            _RangeGridSleeve,
+        )
+
+        # 1) Futures crystal-ball test: resting BUY limit at 98.0; bar 2 crashes open=100 -> low=90 -> close=91
+        #    causing bar-end ema20[2] < ema60[2] and close[2] < ema60[2]. Must FILL first (never magically cancel!),
+        #    use causal bar-1 ATR/EMA60 (not bar 2's spiked ATR=20), and exit at a loss on TREND_FLIP/STOP_LOSS.
+        ts = [1_700_000_000_000 + i * 14_400_000 for i in range(4)]
+        klines = {
+            "ETHUSDT": {
+                "open": [100.0, 100.0, 100.0, 91.0],
+                "high": [101.0, 101.0, 125.0, 92.0],
+                "low": [99.0, 99.0, 90.0, 90.0],
+                "close": [100.0, 100.0, 91.0, 91.0],
+                "volume": [1000.0] * 4,
+            }
+        }
+        ind = {
+            "ETHUSDT": {
+                "ema20": [100.0, 100.0, 93.0, 92.0],
+                "ema60": [98.0, 98.0, 95.0, 94.0],
+                "atr": [2.0, 2.0, 20.0, 15.0],
+            }
+        }
+        p = V2Params.t3g()
+        fut_sl = _FuturesTrendSleeve(initial_cash=200.0, params=p)
+        fut_sl.pending_orders["ETHUSDT"] = _PendingFutOrder(
+            symbol="ETHUSDT", side=1, notional=100.0, limit_price=98.0,
+            created_bar=1, expires_bar=7, signal_atr=2.0, signal_ema60=98.0,
+        )
+        fut_sl.step_intrabar(2, ts, klines, ind)
+        self.assertEqual(fut_sl.pending_filled_count, 1)
+        self.assertEqual(len(fut_sl.trades), 1)
+        self.assertIn(fut_sl.trades[0].exit_reason, ("STOP_LOSS", "TREND_FLIP"))
+        self.assertLess(fut_sl.trades[0].pnl_usdt, 0.0)
+
+        # 2) Futures same-bar TP1 & bar-end ATR test: resting BUY limit at 98.0; bar 2 has high=130 (> TP1=110)
+        #    and low=97 (fills limit), close=99 (still uptrend). Must NOT trigger same-bar TP1_PARTIAL,
+        #    and entry_atr must be causal bar-1 ATR=2.0 (not bar 2's future ATR=12.0).
+        klines2 = {
+            "ETHUSDT": {
+                "open": [100.0, 100.0, 100.0, 99.0],
+                "high": [101.0, 101.0, 130.0, 100.0],
+                "low": [99.0, 99.0, 97.0, 98.0],
+                "close": [100.0, 100.0, 99.0, 99.0],
+                "volume": [1000.0] * 4,
+            }
+        }
+        ind2 = {
+            "ETHUSDT": {
+                "ema20": [100.0, 100.0, 100.0, 100.0],
+                "ema60": [97.0, 97.0, 97.0, 97.0],
+                "atr": [2.0, 2.0, 12.0, 10.0],
+            }
+        }
+        fut_sl2 = _FuturesTrendSleeve(initial_cash=200.0, params=p)
+        fut_sl2.pending_orders["ETHUSDT"] = _PendingFutOrder(
+            symbol="ETHUSDT", side=1, notional=100.0, limit_price=98.0,
+            created_bar=1, expires_bar=7, signal_atr=2.0, signal_ema60=97.0,
+        )
+        fut_sl2.step_intrabar(2, ts, klines2, ind2)
+        self.assertEqual(fut_sl2.pending_filled_count, 1)
+        self.assertEqual(len(fut_sl2.trades), 0)  # No phantom same-bar TP1!
+        pos = fut_sl2.positions["ETHUSDT"]
+        self.assertAlmostEqual(pos.entry_atr, 2.0, places=6)  # Causal bar-1 ATR
+        self.assertAlmostEqual(pos.highest_high, 99.0, places=6)  # Uses close=99, not ambiguous high=130
+        self.assertFalse(pos.tp1_done)
+
+        # 3) Grid same-bar TP test: resting BUY limit at 95.0, TP at 100.0; bar 2 has high=102 and low=94.
+        #    Must fill and stay open (never book instant same-bar TAKE_PROFIT).
+        klines3 = {
+            "ETHUSDT": {
+                "open": [100.0, 100.0, 99.0, 98.0],
+                "high": [101.0, 101.0, 102.0, 101.0],
+                "low": [99.0, 99.0, 94.0, 97.0],
+                "close": [100.0, 100.0, 96.0, 100.5],
+                "volume": [1000.0] * 4,
+            }
+        }
+        grid_sl = _RangeGridSleeve(initial_cash=100.0, params=p)
+        grid_sl.pending_orders["ETHUSDT"] = _PendingGridOrder(
+            symbol="ETHUSDT", side=1, notional=30.0, limit_price=95.0,
+            created_bar=1, expires_bar=4, signal_atr=2.0, tp_price=100.0,
+        )
+        grid_sl.step_intrabar(2, ts, klines3)
+        self.assertIn("ETHUSDT", grid_sl.positions)
+        self.assertEqual(len(grid_sl.trades), 0)  # No phantom same-bar TP!
+        # Next bar (bar 3) reaching high=101 >= tp_price=100 DOES take profit cleanly
+        grid_sl.step_intrabar(3, ts, klines3)
+        self.assertEqual(len(grid_sl.trades), 1)
+        self.assertEqual(grid_sl.trades[0].exit_reason, "TAKE_PROFIT")
+
 
 if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):

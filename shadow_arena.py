@@ -51,32 +51,58 @@ from risk_guardian import (
     is_kill_switch_active,
     validate_committee_decision,
 )
+from core.signals import (
+    compute_fut_initial_stop as _core_compute_fut_initial_stop,
+    compute_fut_pullback_limit as _core_compute_fut_pullback_limit,
+    compute_vol_scaled_slot_notional as _core_compute_vol_scaled_notional,
+    filter_candidates_by_correlation as _core_filter_corr,
+    grid_trend_guard_allows as _core_grid_trend_guard_allows,
+    is_futures_waterfall_breakout as _core_is_waterfall_breakout,
+    is_pending_order_drifted as _core_is_pending_drifted,
+    is_waterfall_blocked_by_squeeze_guard as _core_is_squeeze_blocked,
+    score_futures_trend_candidate as _core_score_fut_cand,
+    select_vol_neutral_xs_ls_pair as _core_select_xs_ls_v2,
+)
 
-# Verified T3g production parameters (Core-10 +327%, Sharpe 1.83, MaxDD -20.2%)
+# Verified V2.3 strict-causal 6-phase production parameters
+# (6-phase Mean +537.6% [Min +510%..+576%], Sharpe 1.68, MaxDD -29.5%, Calmar 3.06, Unseen-6 +41.5%)
 FUTURES_MAX_SLOTS = 3
-FUTURES_MAX_OPEN_MULT = 2.00
+FUTURES_MAX_OPEN_MULT = 1.65
+FUTURES_VOL_PARITY_ENABLED = True
 FUTURES_STAG_BARS = 36
 FUTURES_STAG_ATR_MULT = 1.2
 FUTURES_TP1_ATR_MULT = 6.0
 FUTURES_TP1_CLOSE_FRAC = 0.50
 FUTURES_TP1_BE_ATR = 0.2
+FUTURES_DRIFT_CANCEL_ATR = 2.0
+FUTURES_DRIFT_CANCEL_MIN_AGE_SEC = 14400.0  # Require >= 1x 4H bar (matching backtest bar > created_bar) before drift-cancel
+FUTURES_WATERFALL_IMM_ENABLED = True
+FUTURES_WATERFALL_BODY_ATR = 1.2
+FUTURES_WATERFALL_VOL_MULT = 1.5
 SPOT_SLOW_ATR_MULT = 5.0
 GRID_MAX_SLOTS = 2
 GRID_LIMIT_TTL_SEC = 43200.0  # 3 * 4H bars (12h)
-# Disabled: with the low-vol single-order cap clamp active, strict 3-slot waiting (+82.4% CAGR, Sh=1.54, MDD=-35.0%)
-# outperforms 12h/2.2ATR preemption (+47.0% CAGR, Sh=1.08, MDD=-40.0%) across 3yr 14-coin history.
+# Classic RSI Grid retired (lost -57.8% across all 6 strict-causal phases); replaced by Market-Neutral XS_LS_V2
+GRID_CLASSIC_ENABLED = False
+XS_LS_V2_ENABLED = True
+XS_LS_NOTIONAL_FRAC = 0.55
+XS_LS_MIN_SPREAD = 0.14
+XS_LS_HOLD_BARS = 18
+XS_LS_STOP_ATR = 3.0
+# Disabled: drift-cancel (2.0*ATR) + waterfall breakout handles runaway markets more cleanly than arbitrary preemption
 FUTURES_PREEMPT_ENABLED = False
-FUTURES_PREEMPT_MIN_AGE_SEC = 43200.0  # Give pending Option-A order >=12h before preemption
-FUTURES_PREEMPT_MIN_DIST_ATR = 2.2     # Only preempt if price drifted >=2.2x ATR away from limit
+FUTURES_PREEMPT_MIN_AGE_SEC = 43200.0
+FUTURES_PREEMPT_MIN_DIST_ATR = 2.2
+# Verified V2.2/V2.3 alpha factors (OI + Taker + Global Account L/S + Top Position L/S)
+FUTURES_FUNDING_CROWD_STRENGTH = 0.35
+FUTURES_FUNDING_CROWD_THRESH = 0.25
+FUTURES_OI_FACTOR_WEIGHT = 0.20
+FUTURES_CORR_DEDUP_MAX = 1.0
 
 
 def _grid_trend_guard_allows(side: int, snap: dict[str, Any], btc_snap: dict[str, Any]) -> bool:
-    """Block counter-trend Range Grid entries during strong bulls (no shorts) or steep crashes (no longs)."""
-    if side == -1 and float(btc_snap["close"]) > float(btc_snap["ema60"]) and float(snap["close"]) > float(snap["ema60"]):
-        return False
-    if side == 1 and float(btc_snap["close"]) < float(btc_snap["ema60"]) and float(snap["ret_14d"]) < -0.15:
-        return False
-    return True
+    """Delegate to shared core.signals.grid_trend_guard_allows for backtest-live parity."""
+    return _core_grid_trend_guard_allows(side, snap, btc_snap)
 
 
 def is_protective_order_conflict(exc: Exception) -> bool:
@@ -105,6 +131,7 @@ def compute_market_snapshots(
         highs = [k["high"] for k in ks]
         lows = [k["low"] for k in ks]
         closes = [k["close"] for k in ks]
+        vols = [float(k.get("volume", 0.0) or 0.0) for k in ks]
 
         e20 = ema(closes, 20)[-1]
         e60 = ema(closes, 60)[-1]
@@ -116,6 +143,12 @@ def compute_market_snapshots(
         cur_vol = realized_vol(closes, 84)[-1]
         if None in (e20, e60, e120, e300, cur_atr, cur_adx, cur_rsi, cur_vol):
             raise ValueError(f"Indicator warmup incomplete for {sym}")
+
+        # Strictly causal prior-20-bar Donchian channel and volume ratio (excluding current bar ks[-1])
+        don_hi20 = max(highs[-21:-1])
+        don_lo20 = min(lows[-21:-1])
+        avg_v20 = sum(vols[-21:-1]) / 20.0
+        vol_ratio20 = (vols[-1] / avg_v20) if avg_v20 > 0 else 1.0
 
         c = closes[-1]
         fs = funding_by_sym.get(sym) or []
@@ -133,6 +166,9 @@ def compute_market_snapshots(
             "high": highs[-1],
             "low": lows[-1],
             "close": c,
+            "don_hi20": float(don_hi20),
+            "don_lo20": float(don_lo20),
+            "vol_ratio20": float(vol_ratio20),
             "ret_24h": (c / closes[-7]) - 1.0,
             "ret_7d": (c / closes[-43]) - 1.0,
             "ret_14d": (c / closes[-85]) - 1.0,
@@ -151,6 +187,11 @@ def compute_market_snapshots(
             "funding_last_6": f_rates[-6:],
             "funding_last_ts": int(f_ts),
             "funding_7d_ann": float(f_7d_ann),
+            "recent_rets_42": [
+                (closes[k] / closes[k - 1]) - 1.0
+                for k in range(max(1, len(closes) - 42), len(closes))
+                if closes[k - 1] > 0
+            ],
         }
     return snapshots
 
@@ -168,7 +209,7 @@ def _find_futures_trend_candidates(
     ledger: V21PortfolioLedger,
     blacklist: set[str],
 ) -> list[tuple[float, int, str]]:
-    """Return sorted (score, side, symbol) FUTURES_TREND entry candidates."""
+    """Return sorted (score, side, symbol) FUTURES_TREND entry candidates via shared core.signals."""
     btc_snap = snapshots["BTCUSDT"]
     cands: list[tuple[float, int, str]] = []
     for sym in FUTURES_TREND_UNIVERSE:
@@ -182,12 +223,37 @@ def _find_futures_trend_candidates(
         ):
             continue
         snap = snapshots[sym]
-        if snap["adx"] > 18.0:
-            if snap["close"] > snap["ema20"] and snap["ema20"] > snap["ema60"] and snap["close"] > snap["ema300"] and btc_snap["close"] > btc_snap["ema60"] and snap["ret_14d"] > 0.04:
-                cands.append((snap["ret_14d"] / max(snap["vol"], 0.10), 1, sym))
-            elif snap["close"] < snap["ema20"] and snap["ema20"] < snap["ema60"] and snap["close"] < snap["ema300"] and btc_snap["close"] < btc_snap["ema60"] and snap["ret_14d"] < -0.04:
-                cands.append((abs(snap["ret_14d"]) / max(snap["vol"], 0.10), -1, sym))
+        df = snap.get("deriv_factor") if isinstance(snap.get("deriv_factor"), dict) else None
+        oi_sc = float(df.get("deriv_score", 0.0)) if df else 0.0
+        scored = _core_score_fut_cand(
+            sym,
+            snap,
+            btc_snap,
+            adx_min=18.0,
+            ret14_min=0.04,
+            funding_crowd_strength=FUTURES_FUNDING_CROWD_STRENGTH,
+            funding_crowd_thresh=FUTURES_FUNDING_CROWD_THRESH,
+            oi_factor_score=oi_sc,
+            oi_factor_weight=FUTURES_OI_FACTOR_WEIGHT if df else 0.0,
+        )
+        if scored is not None:
+            cands.append((scored[0], scored[1], sym))
     cands.sort(reverse=True)
+    if FUTURES_CORR_DEDUP_MAX < 1.0 and cands:
+        rets_map = {
+            s: sn["recent_rets_42"]
+            for s, sn in snapshots.items()
+            if isinstance(sn.get("recent_rets_42"), list) and len(sn["recent_rets_42"]) >= 8
+        }
+        if rets_map:
+            active_syms = list(ledger.fut_positions.keys()) + list(ledger.pending_fut_orders.keys())
+            cands = _core_filter_corr(
+                cands,
+                active_syms,
+                rets_map,
+                max_corr=FUTURES_CORR_DEDUP_MAX,
+                max_picks=len(cands),
+            )
     return cands
 
 
@@ -268,7 +334,7 @@ def diagnose_4h_signals(
                 entries.append(("FUTURES_TREND", sym, side, sc))
                 entry_map.setdefault(sym, ("FUTURES_TREND", side, sc))
 
-        if btc_snap["adx"] < 26.0 and (len(ledger.grid_positions) + len(ledger.pending_grid_orders)) < GRID_MAX_SLOTS and decision.target_weights["RANGE_GRID"] > 0.05:
+        if GRID_CLASSIC_ENABLED and btc_snap["adx"] < 26.0 and (len(ledger.grid_positions) + len(ledger.pending_grid_orders)) < GRID_MAX_SLOTS and decision.target_weights["RANGE_GRID"] > 0.05:
             for sym in RANGE_GRID_UNIVERSE:
                 if (
                     sym in blacklist
@@ -315,8 +381,15 @@ def diagnose_4h_signals(
                 "detail": f"A方案回踩限价 @{float(po['limit_price']):.4f} (余{rem_h:.1f}h)",
             }
         elif sym in ledger.grid_positions:
-            s_dir = "LONG" if ledger.grid_positions[sym]["side"] == 1 else "SHORT"
-            per_coin[sym] = {"status": f"HOLDING_{s_dir}", "sleeve": "RANGE_GRID", "side": s_dir, "detail": "网格持仓盯盘中"}
+            gpos = ledger.grid_positions[sym]
+            s_dir = "LONG" if gpos["side"] == 1 else "SHORT"
+            if gpos.get("entry_mode") == "XS_LS_V2":
+                hb = int(gpos.get("bars_held", 0))
+                mh = int(gpos.get("xs_hold_bars", XS_LS_HOLD_BARS))
+                det = f"XS中性配对({'多' if gpos['side'] == 1 else '空'}腿 {hb}/{mh}期)"
+            else:
+                det = "网格持仓盯盘中"
+            per_coin[sym] = {"status": f"HOLDING_{s_dir}", "sleeve": "RANGE_GRID", "side": s_dir, "detail": det}
         elif sym in ledger.pending_grid_orders:
             po = ledger.pending_grid_orders[sym]
             s_dir = "LONG" if int(po["side"]) == 1 else "SHORT"
@@ -491,25 +564,13 @@ def _lookup_recent_spot_sell_fill(
 
 
 def _compute_fut_initial_stop(side: int, ep: float, cur_atr: float, ema60: float | None = None) -> float:
-    """C1_EMA60_Floor initial stop: 3.0x ATR anchored outside EMA60 +/- 0.5x ATR, capped at +/-15%."""
-    if side == 1:
-        base = ep - 3.0 * cur_atr
-        if ema60 is not None and ema60 > 0:
-            base = min(base, ema60 - 0.5 * cur_atr)
-        return max(base, ep * 0.85)
-    base = ep + 3.0 * cur_atr
-    if ema60 is not None and ema60 > 0:
-        base = max(base, ema60 + 0.5 * cur_atr)
-    return min(base, ep * 1.15)
+    """Delegate to shared core.signals.compute_fut_initial_stop for backtest-live parity."""
+    return _core_compute_fut_initial_stop(side, ep, cur_atr, ema60=ema60)
 
 
 def _compute_fut_pullback_limit(side: int, ref_close: float, cur_atr: float, atr_mult: float = 1.0) -> float:
-    """Option A entry limit price: wait for 1.0x ATR pullback against trend direction."""
-    if cur_atr <= 0 or atr_mult <= 0:
-        return ref_close
-    if side == 1:
-        return max(ref_close - atr_mult * cur_atr, ref_close * 0.50)
-    return ref_close + atr_mult * cur_atr
+    """Delegate to shared core.signals.compute_fut_pullback_limit for backtest-live parity."""
+    return _core_compute_fut_pullback_limit(side, ref_close, cur_atr, atr_mult=atr_mult)
 
 
 def _extract_futures_order_fill(resp: Any) -> tuple[float, float]:
@@ -556,6 +617,7 @@ class V21PortfolioLedger:
     prompt_tokens: int = 0
     output_tokens: int = 0
     rebalance_trimmed_orders: dict[str, dict[str, Any]] = field(default_factory=dict)
+    last_wallet_transfer_ts: float = 0.0
     on_position_opened: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False, compare=False)
 
     def _emit_position_opened(
@@ -618,6 +680,7 @@ class V21PortfolioLedger:
             "prompt_tokens": self.prompt_tokens,
             "output_tokens": self.output_tokens,
             "rebalance_trimmed_orders": self.rebalance_trimmed_orders,
+            "last_wallet_transfer_ts": self.last_wallet_transfer_ts,
         }
 
     @classmethod
@@ -647,6 +710,7 @@ class V21PortfolioLedger:
             prompt_tokens=int(d.get("prompt_tokens", 0)),
             output_tokens=int(d.get("output_tokens", 0)),
             rebalance_trimmed_orders=dict(d.get("rebalance_trimmed_orders") or {}),
+            last_wallet_transfer_ts=float(d.get("last_wallet_transfer_ts", 0.0) or 0.0),
         )
 
     def defense_equity(self, snapshots: dict[str, dict[str, Any]]) -> float:
@@ -809,6 +873,14 @@ class V21PortfolioLedger:
                     ev = self._cancel_and_record_rebalance_trim(sleeve, sym, dict(po), is_live, client, filters, snapshots)
                     if ev:
                         events.append(ev)
+                    continue
+                # Refresh undersized DEFENSIVE-era pending orders when FUTURES_TREND weight recovers upward
+                if sleeve == "FUTURES_TREND" and w >= 0.40 and target_eq >= 80.0:
+                    normal_slot_floor = min(target_eq * 0.24, 35.0)
+                    if pend_not > 0.0 and pend_not < normal_slot_floor:
+                        ev = self.cancel_pending_order(sleeve, sym, "REBALANCE_UPSIZE", is_live, client, filters, snapshots)
+                        if ev:
+                            events.append(ev)
 
             while pending_map:
                 open_notional = sum(
@@ -891,8 +963,16 @@ class V21PortfolioLedger:
         snapshots: dict[str, dict[str, Any]],
         client: BinanceClient,
         min_transfer_usdt: float = 5.0,
+        min_interval_sec: float = 0.0,
+        deadband_pct: float = 0.0,
+        force: bool = False,
     ) -> dict[str, Any] | None:
         """Align real Binance Spot vs USD-M Futures USDT split to DEFENSE_POOL weight safely."""
+        now_ts = time.time()
+        if (not force) and min_interval_sec > 0.0 and self.last_wallet_transfer_ts > 0.0:
+            if (now_ts - self.last_wallet_transfer_ts) < min_interval_sec:
+                return None
+
         spot_bal = client.get_spot_balances()
         spot_usdt = float(spot_bal.get("USDT", 0.0))
         fut_bal = client.get_futures_usdt_balance()
@@ -922,7 +1002,11 @@ class V21PortfolioLedger:
 
         target_spot_eq = total_real_eq * float(target_weights.get("DEFENSE_POOL", 0.10))
         delta = target_spot_eq - spot_real_eq
-        if abs(delta) < min_transfer_usdt:
+        effective_min_transfer = max(
+            min_transfer_usdt,
+            (total_real_eq * deadband_pct) if (not force and deadband_pct > 0.0) else 0.0,
+        )
+        if abs(delta) < effective_min_transfer:
             return None
 
         if delta > 0:
@@ -940,6 +1024,7 @@ class V21PortfolioLedger:
                 return None
             res = client.transfer_usdt_between_spot_and_futures("SPOT_TO_FUTURES", amt)
 
+        self.last_wallet_transfer_ts = now_ts
         return {
             "ts": datetime.now(timezone.utc).isoformat(),
             "direction": res["direction"],
@@ -1548,6 +1633,18 @@ class V21PortfolioLedger:
                         or (side == -1 and float(c_ref) > float(e60) and float(e20) > float(e60))
                     )
                 )
+            # V2.3: Clear stale runaway FUTURES_TREND limits once aged >= 1 bar (4h) and price drifted >= 2.0*ATR
+            live_px_cur = float((px_snap or {}).get("close", c_ref or 0.0) or 0.0)
+            eff_atr_cur = float((snap_ref or {}).get("atr", po.get("signal_atr", 0.0)) or 0.0)
+            order_age_sec = max(0.0, eff_now - float(po.get("created_at", eff_now) or eff_now))
+            drifted = (
+                bucket == "FUTURES_TREND"
+                and FUTURES_DRIFT_CANCEL_ATR > 0.0
+                and order_age_sec >= FUTURES_DRIFT_CANCEL_MIN_AGE_SEC
+                and _core_is_pending_drifted(
+                    side, limit_px, live_px_cur, eff_atr_cur, max_drift_atr=FUTURES_DRIFT_CANCEL_ATR
+                )
+            )
 
             if is_live and client is not None:
                 oid = po.get("order_id")
@@ -1580,8 +1677,13 @@ class V21PortfolioLedger:
                         events.append(f"RT_LIMIT_EXTERNAL_CANCEL:{sym}")
                     continue
 
-                if invalidated or expired:
-                    reason = ("GRID_INVALID" if bucket == "RANGE_GRID" else "TREND_FLIP") if invalidated else "EXPIRED"
+                if invalidated or expired or drifted:
+                    if invalidated:
+                        reason = "GRID_INVALID" if bucket == "RANGE_GRID" else "TREND_FLIP"
+                    elif expired:
+                        reason = "EXPIRED"
+                    else:
+                        reason = "DRIFT_EXPIRED"
                     ev = self.cancel_pending_order(bucket, sym, reason, True, client, filters, ref_snaps)
                     if ev:
                         events.append(ev)
@@ -1617,6 +1719,9 @@ class V21PortfolioLedger:
                 pending_map.pop(sym, None)
                 reason = "GRID_INVALID" if bucket == "RANGE_GRID" else "TREND_FLIP"
                 events.append(f"RT_LIMIT_CANCEL:{reason}:{sym}")
+            elif drifted and not same_or_earlier_bar:
+                pending_map.pop(sym, None)
+                events.append(f"RT_LIMIT_CANCEL:DRIFT_EXPIRED:{sym}")
 
         return events
 
@@ -2260,6 +2365,7 @@ class V21PortfolioLedger:
         pullback_atr_mult: float = 1.0,
         pullback_ttl_sec: float = 86400.0,
         now_ts: float | None = None,
+        allow_compounding: bool = True,
     ) -> bool:
         if (
             sym in self.fut_positions
@@ -2271,10 +2377,15 @@ class V21PortfolioLedger:
         ):
             return False
         snap = snapshots[sym]
-        raw_frac = min(0.70, max(0.35, 0.55 * (0.60 / max(snap["vol"], 0.30))))
-        notional = f_eq * raw_frac * scale
+        if FUTURES_VOL_PARITY_ENABLED:
+            base_notional = f_eq * (FUTURES_MAX_OPEN_MULT / max(FUTURES_MAX_SLOTS, 1)) * 0.85 * scale
+            notional = _core_compute_vol_scaled_notional(base_notional, float(snap["vol"]), target_vol_ann=0.65)
+        else:
+            raw_frac = min(0.70, max(0.35, 0.55 * (0.60 / max(snap["vol"], 0.30))))
+            notional = f_eq * raw_frac * scale
         fut_open = sum(p["qty"] * snapshots[s]["close"] for s, p in self.fut_positions.items()) + self.pending_futures_notional()
-        max_single = max(MAX_SINGLE_ORDER_USDT, capital_cap_usdt * 0.50)
+        eff_eq_cap = max(cur_eq, 0.0) if allow_compounding else min(cur_eq, capital_cap_usdt)
+        max_single = max(MAX_SINGLE_ORDER_USDT, eff_eq_cap * 0.50)
         notional = min(notional, max(f_eq * FUTURES_MAX_OPEN_MULT - fut_open, 0.0), max_single)
         guard = check_order_guard(
             notional,
@@ -2283,12 +2394,26 @@ class V21PortfolioLedger:
             self.gross_futures_notional(snapshots) + self.pending_futures_notional(),
             cur_eq,
             capital_cap_usdt,
+            allow_compounding=allow_compounding,
         )
         if not guard.allowed:
             return False
 
         eff_mode = str(entry_mode or "immediate").strip().lower()
         cur_atr = float(snap.get("atr", 0.0) or 0.0)
+        is_waterfall = (
+            eff_mode == "atr_pullback"
+            and FUTURES_WATERFALL_IMM_ENABLED
+            and _core_is_waterfall_breakout(
+                side,
+                snap,
+                body_atr_mult=FUTURES_WATERFALL_BODY_ATR,
+                vol_ratio_min=FUTURES_WATERFALL_VOL_MULT,
+            )
+            and not _core_is_squeeze_blocked(side, snap.get("deriv_factor"))
+        )
+        if is_waterfall:
+            eff_mode = "waterfall_breakout"
         if eff_mode == "atr_pullback" and pullback_atr_mult > 0 and cur_atr > 0:
             eff_now = time.time() if now_ts is None else float(now_ts)
             sig_close = float(snap["close"])
@@ -2333,6 +2458,7 @@ class V21PortfolioLedger:
             crt_ts, exp_ts, eff_ttl, eff_bar = self._resolve_pending_schedule(
                 "FUTURES_TREND", sym, side, eff_now, pullback_ttl_sec, int(snap.get("bar_open_ts", 0) or 0)
             )
+            df_s = snap.get("deriv_factor") if isinstance(snap.get("deriv_factor"), dict) else {}
             self.pending_fut_orders[sym] = {
                 "symbol": sym,
                 "side": side,
@@ -2343,6 +2469,10 @@ class V21PortfolioLedger:
                 "signal_atr": cur_atr,
                 "signal_ema60": float(snap["ema60"]) if snap.get("ema60") is not None else None,
                 "signal_score": sig_score,
+                "signal_adx": float(snap.get("adx", 0.0) or 0.0),
+                "signal_ret14": float(snap.get("ret_14d", 0.0) or 0.0),
+                "signal_deriv_score": float(df_s.get("deriv_score", 0.0) or 0.0) if df_s else None,
+                "signal_squeeze_risk": str(df_s.get("squeeze_risk") or "NONE") if df_s else None,
                 "stop_price_est": stop_est,
                 "created_at": crt_ts,
                 "expires_at": exp_ts,
@@ -2398,6 +2528,7 @@ class V21PortfolioLedger:
 
         self.fut_cash -= fee
         self.fees_paid += fee
+        df_s = snap.get("deriv_factor") if isinstance(snap.get("deriv_factor"), dict) else {}
         self.fut_positions[sym] = {
             "side": side,
             "qty": qty,
@@ -2408,6 +2539,14 @@ class V21PortfolioLedger:
             "lowest_low": ep,
             "bars_held": 0,
             "tp1_done": False,
+            "signal_adx": float(snap.get("adx", 0.0) or 0.0),
+            "signal_ret14": float(snap.get("ret_14d", 0.0) or 0.0),
+            "signal_deriv_score": float(df_s.get("deriv_score", 0.0) or 0.0) if df_s else None,
+            "entry_mode": (
+                "WATERFALL_BREAKOUT"
+                if is_waterfall
+                else ("MAKER_FIRST" if _should_use_maker_first(is_live, client) else "IMMEDIATE")
+            ),
         }
         if is_live and client is not None:
             try:
@@ -2426,9 +2565,153 @@ class V21PortfolioLedger:
             entry_price=ep,
             entry_fee=fee,
             stop_price=stop_px,
-            entry_mode="MAKER_FIRST" if _should_use_maker_first(is_live, client) else "IMMEDIATE",
+            entry_mode=(
+                "WATERFALL_BREAKOUT"
+                if is_waterfall
+                else ("MAKER_FIRST" if _should_use_maker_first(is_live, client) else "IMMEDIATE")
+            ),
         )
         return True
+
+    def _open_xs_ls_pair(
+        self,
+        snapshots: dict[str, dict[str, Any]],
+        g_eq: float,
+        scale: float,
+        cur_eq: float,
+        blacklist: set[str],
+        is_live: bool,
+        client: BinanceClient | None,
+        filters: dict[str, dict[str, dict[str, str]]] | None,
+        capital_cap_usdt: float,
+        *,
+        allow_compounding: bool = True,
+    ) -> list[str]:
+        """Open V2.3 vol-neutral market-neutral Cross-Sectional L/S pair inside the RANGE_GRID sleeve."""
+        if self.grid_positions or self.pending_grid_orders or g_eq <= 10.0:
+            return []
+        excluded = (
+            set(blacklist)
+            | set(self.fut_positions.keys())
+            | set(self.pending_fut_orders.keys())
+        )
+        pair = _core_select_xs_ls_v2(
+            snapshots,
+            RANGE_GRID_UNIVERSE,
+            excluded=excluded,
+            min_score_spread=XS_LS_MIN_SPREAD,
+            blend_7d_14d=True,
+            vol_neutral=True,
+        )
+        if pair is None:
+            return []
+        l_sym, s_sym, spread, w_l, w_s = pair
+        tot_pair_notional = g_eq * (2.0 * XS_LS_NOTIONAL_FRAC) * scale
+        n_l = tot_pair_notional * w_l
+        n_s = tot_pair_notional * w_s
+        if (n_l + n_s) > g_eq * 1.60 + 1e-6:
+            return []
+
+        # Atomic pre-check of both legs so we never open an unhedged half-pair
+        base_gross = self.gross_futures_notional(snapshots) + self.pending_futures_notional()
+        g_l = check_order_guard(n_l, l_sym, "futures", base_gross, cur_eq, capital_cap_usdt, allow_compounding=allow_compounding)
+        g_s = check_order_guard(n_s, s_sym, "futures", base_gross + n_l, cur_eq, capital_cap_usdt, allow_compounding=allow_compounding)
+        if not (g_l.allowed and g_s.allowed):
+            return []
+        total_est_fee = (n_l + n_s) * PERP_FEE_RATE
+        if total_est_fee >= self.grid_cash:
+            return []
+
+        opened: list[str] = []
+        live_fut = client.get_futures_positions() if (is_live and client is not None) else {}
+        if is_live and client is not None:
+            for check_s in (l_sym, s_sym):
+                if check_s in live_fut and float(live_fut[check_s].get("qty", 0.0) or 0.0) > 0:
+                    return []
+
+        for sym_leg, side_leg, leg_notional, pair_other, leg_w in (
+            (l_sym, 1, n_l, s_sym, w_l),
+            (s_sym, -1, n_s, l_sym, w_s),
+        ):
+            snap = snapshots[sym_leg]
+            ep = float(snap["close"]) * (1.0 + SLIPPAGE_RATE * side_leg)
+            cur_atr = float(snap.get("atr", ep * 0.03) or ep * 0.03)
+            qty = leg_notional / ep
+            fee = leg_notional * PERP_FEE_RATE
+            stop_px = (
+                max(ep - XS_LS_STOP_ATR * cur_atr, ep * 0.88)
+                if side_leg == 1
+                else ep + XS_LS_STOP_ATR * cur_atr
+            )
+            if is_live and client is not None:
+                f_meta = (filters or {}).get("futures", {}).get(sym_leg, {})
+                f_step = f_meta.get("stepSize", "0.001")
+                f_tick = f_meta.get("tickSize", "0.01")
+                q_str = round_step(qty, f_step)
+                if Decimal(q_str) <= 0 or float(Decimal(q_str)) * ep < PERP_MIN_NOTIONAL.get(sym_leg, 10.0):
+                    continue
+                open_side = "BUY" if side_leg == 1 else "SELL"
+                close_side = "SELL" if side_leg == 1 else "BUY"
+                client.set_futures_leverage(sym_leg, 2)
+                if _should_use_maker_first(is_live, client):
+                    mres = client.execute_maker_first_order(sym_leg, "futures", open_side, q_str, f_tick, f_step, reduce_only=False)
+                    ex_q = float(mres.get("executed_qty", 0.0) or 0.0)
+                    avg_p = float(mres.get("avg_price", 0.0) or 0.0)
+                    qty = ex_q if ex_q > 0 else float(Decimal(q_str))
+                    if avg_p > 0:
+                        ep = avg_p
+                        stop_px = (
+                            max(ep - XS_LS_STOP_ATR * cur_atr, ep * 0.88)
+                            if side_leg == 1
+                            else ep + XS_LS_STOP_ATR * cur_atr
+                        )
+                    mq = float(mres.get("maker_qty", 0.0) or 0.0)
+                    tq = float(mres.get("taker_qty", 0.0) or 0.0)
+                    fee = (mq * ep * PERP_MAKER_FEE_RATE + tq * ep * PERP_FEE_RATE) if (mq + tq > 0) else (qty * ep * PERP_FEE_RATE)
+                else:
+                    client.place_futures_market_order(sym_leg, open_side, q_str)
+                    qty = float(Decimal(q_str))
+                    fee = qty * ep * PERP_FEE_RATE
+
+            self.grid_cash -= fee
+            self.fees_paid += fee
+            self.grid_positions[sym_leg] = {
+                "side": side_leg,
+                "qty": qty,
+                "entry_price": ep,
+                "entry_fee": fee,
+                "stop_price": stop_px,
+                "tp_price": 0.0,
+                "bars_held": 0,
+                "entry_mode": "XS_LS_V2",
+                "xs_hold_bars": XS_LS_HOLD_BARS,
+                "xs_spread": spread,
+                "xs_pair_with": pair_other,
+                "xs_leg_weight": round(float(leg_w), 4),
+                "signal_ret7": float(snap.get("ret_7d", 0.0) or 0.0),
+                "signal_ret14": float(snap.get("ret_14d", 0.0) or 0.0),
+            }
+            if is_live and client is not None:
+                try:
+                    client.place_futures_stop_market(sym_leg, close_side, round_tick(stop_px, f_tick))
+                except Exception as exc:
+                    if is_protective_order_conflict(exc):
+                        self.grid_positions[sym_leg].pop("stop_order_error", None)
+                    else:
+                        self.grid_positions[sym_leg]["stop_order_error"] = str(exc)[:140]
+            self._emit_position_opened(
+                is_live=is_live,
+                sleeve="RANGE_GRID",
+                symbol=sym_leg,
+                side="LONG" if side_leg == 1 else "SHORT",
+                qty=qty,
+                entry_price=ep,
+                entry_fee=fee,
+                stop_price=stop_px,
+                entry_mode="XS_LS_V2",
+            )
+            opened.append(f"XS_OPEN:{sym_leg}:{'LONG' if side_leg == 1 else 'SHORT'}")
+        return opened
 
     def _open_grid(
         self,
@@ -2579,8 +2862,9 @@ class V21PortfolioLedger:
                 px = prices.get(sym)
                 if px is None:
                     continue
-                if (pos["side"] == 1 and (px <= pos["stop_price"] or px >= pos["tp_price"])) or (
-                    pos["side"] == -1 and (px >= pos["stop_price"] or px <= pos["tp_price"])
+                tp_p = float(pos.get("tp_price", 0.0) or 0.0)
+                if (pos["side"] == 1 and (px <= pos["stop_price"] or (tp_p > 0.0 and px >= tp_p))) or (
+                    pos["side"] == -1 and (px >= pos["stop_price"] or (tp_p > 0.0 and px <= tp_p))
                 ):
                     return True
             return False
@@ -2613,11 +2897,12 @@ class V21PortfolioLedger:
                 pos = self.grid_positions[sym]
                 if px is None:
                     continue
+                tp_p = float(pos.get("tp_price", 0.0) or 0.0)
                 if (pos["side"] == 1 and px <= pos["stop_price"]) or (pos["side"] == -1 and px >= pos["stop_price"]):
                     fill = px * (1.0 - SLIPPAGE_RATE * pos["side"])
                     self._close_fut("RANGE_GRID", self.grid_positions, sym, fill, "RT_STOP_LOSS", False, is_live, client, filters, trades_log)
                     events.append(f"RT_SL:GRID:{sym}")
-                elif (pos["side"] == 1 and px >= pos["tp_price"]) or (pos["side"] == -1 and px <= pos["tp_price"]):
+                elif tp_p > 0.0 and ((pos["side"] == 1 and px >= tp_p) or (pos["side"] == -1 and px <= tp_p)):
                     self._close_fut("RANGE_GRID", self.grid_positions, sym, px, "RT_TAKE_PROFIT", True, is_live, client, filters, trades_log)
                     events.append(f"RT_TP:GRID:{sym}")
 
@@ -2651,6 +2936,7 @@ class V21PortfolioLedger:
         fut_pullback_atr_mult: float = 1.0,
         fut_pullback_ttl_sec: float = 86400.0,
         now_ts: float | None = None,
+        allow_compounding: bool = True,
     ) -> list[str]:
         """Execute confirmed intrabar 4H-rule entries and trend-flip exits on 10s ticks."""
         events: list[str] = []
@@ -2685,11 +2971,12 @@ class V21PortfolioLedger:
 
         self._rebalance_cash(decision.target_weights, snapshots)
         scale = dd_res.scale_factor
+        eff_cap = max(cur_eq, capital_cap_usdt) if allow_compounding else capital_cap_usdt
 
         for sleeve, sym, _, _ in confirmed_entries:
-            if sleeve == "FUNDING_ARB" and self._open_arb(sym, snapshots, cur_eq, is_live, client, filters, capital_cap_usdt):
+            if sleeve == "FUNDING_ARB" and self._open_arb(sym, snapshots, cur_eq, is_live, client, filters, eff_cap):
                 events.append(f"RT_OPEN:FUNDING_ARB:{sym}:ARB")
-            elif sleeve == "SPOT_CORE" and self._open_spot(sym, snapshots, self.defense_equity(snapshots), scale, cur_eq, is_live, client, filters, capital_cap_usdt):
+            elif sleeve == "SPOT_CORE" and self._open_spot(sym, snapshots, self.defense_equity(snapshots), scale, cur_eq, is_live, client, filters, eff_cap):
                 events.append(f"RT_OPEN:SPOT_CORE:{sym}:LONG")
 
         fut_entries = sorted((e for e in confirmed_entries if e[0] == "FUTURES_TREND"), key=lambda x: x[3], reverse=True)
@@ -2708,11 +2995,12 @@ class V21PortfolioLedger:
                 is_live,
                 client,
                 filters,
-                capital_cap_usdt,
+                eff_cap,
                 entry_mode=fut_entry_mode,
                 pullback_atr_mult=fut_pullback_atr_mult,
                 pullback_ttl_sec=fut_pullback_ttl_sec,
                 now_ts=now_ts,
+                allow_compounding=allow_compounding,
             ):
                 if sym in self.pending_fut_orders:
                     lpx = float(self.pending_fut_orders[sym]["limit_price"])
@@ -2721,7 +3009,7 @@ class V21PortfolioLedger:
                     events.append(f"RT_OPEN:FUTURES_TREND:{sym}:{'LONG' if side == 1 else 'SHORT'}")
 
         for sleeve, sym, side, _ in confirmed_entries:
-            if sleeve == "RANGE_GRID" and self._open_grid(sym, side, snapshots, self.grid_equity(snapshots), scale, cur_eq, is_live, client, filters, capital_cap_usdt, now_ts=now_ts):
+            if sleeve == "RANGE_GRID" and self._open_grid(sym, side, snapshots, self.grid_equity(snapshots), scale, cur_eq, is_live, client, filters, eff_cap, now_ts=now_ts):
                 if sym in self.pending_grid_orders:
                     lpx = float(self.pending_grid_orders[sym]["limit_price"])
                     events.append(f"RT_LIMIT_PLACE:RANGE_GRID:{sym}:{'LONG' if side == 1 else 'SHORT'}@{lpx:.4f}")
@@ -2744,6 +3032,7 @@ class V21PortfolioLedger:
         fut_pullback_atr_mult: float = 1.0,
         fut_pullback_ttl_sec: float = 86400.0,
         now_ts: float | None = None,
+        allow_compounding: bool = True,
     ) -> dict[str, Any]:
         """Run one 4H decision/execution cycle for this portfolio ledger."""
         # 0. Reconcile exchange-closed positions & pending Option-A limits before processing exits/entries
@@ -2832,20 +3121,23 @@ class V21PortfolioLedger:
             pos = self.grid_positions[sym]
             snap = snapshots[sym]
             pos["bars_held"] = int(pos.get("bars_held", 0)) + 1
+            is_xs = pos.get("entry_mode") == "XS_LS_V2"
+            tp_p = float(pos.get("tp_price", 0.0) or 0.0)
+            max_hold = int(pos.get("xs_hold_bars", XS_LS_HOLD_BARS)) if is_xs else 36
             if pos["side"] == 1:
                 if snap["low"] <= pos["stop_price"]:
-                    self._close_fut("RANGE_GRID", self.grid_positions, sym, min(snap["open"], pos["stop_price"]) * (1.0 - SLIPPAGE_RATE), "STOP_LOSS", False, is_live, client, filters, trades_log)
-                elif snap["high"] >= pos["tp_price"]:
-                    self._close_fut("RANGE_GRID", self.grid_positions, sym, max(snap["open"], pos["tp_price"]), "TAKE_PROFIT", True, is_live, client, filters, trades_log)
-                elif pos["bars_held"] >= 36:
-                    self._close_fut("RANGE_GRID", self.grid_positions, sym, snap["close"] * (1.0 - SLIPPAGE_RATE), "TIME_STOP", False, is_live, client, filters, trades_log)
+                    self._close_fut("RANGE_GRID", self.grid_positions, sym, min(snap["open"], pos["stop_price"]) * (1.0 - SLIPPAGE_RATE), "XS_STOP" if is_xs else "STOP_LOSS", False, is_live, client, filters, trades_log)
+                elif (not is_xs) and tp_p > 0.0 and snap["high"] >= tp_p:
+                    self._close_fut("RANGE_GRID", self.grid_positions, sym, max(snap["open"], tp_p), "TAKE_PROFIT", True, is_live, client, filters, trades_log)
+                elif pos["bars_held"] >= max_hold:
+                    self._close_fut("RANGE_GRID", self.grid_positions, sym, snap["close"] * (1.0 - SLIPPAGE_RATE), "XS_REBAL" if is_xs else "TIME_STOP", False, is_live, client, filters, trades_log)
             else:
                 if snap["high"] >= pos["stop_price"]:
-                    self._close_fut("RANGE_GRID", self.grid_positions, sym, max(snap["open"], pos["stop_price"]) * (1.0 + SLIPPAGE_RATE), "STOP_LOSS", False, is_live, client, filters, trades_log)
-                elif snap["low"] <= pos["tp_price"]:
-                    self._close_fut("RANGE_GRID", self.grid_positions, sym, min(snap["open"], pos["tp_price"]), "TAKE_PROFIT", True, is_live, client, filters, trades_log)
-                elif pos["bars_held"] >= 36:
-                    self._close_fut("RANGE_GRID", self.grid_positions, sym, snap["close"] * (1.0 + SLIPPAGE_RATE), "TIME_STOP", False, is_live, client, filters, trades_log)
+                    self._close_fut("RANGE_GRID", self.grid_positions, sym, max(snap["open"], pos["stop_price"]) * (1.0 + SLIPPAGE_RATE), "XS_STOP" if is_xs else "STOP_LOSS", False, is_live, client, filters, trades_log)
+                elif (not is_xs) and tp_p > 0.0 and snap["low"] <= tp_p:
+                    self._close_fut("RANGE_GRID", self.grid_positions, sym, min(snap["open"], tp_p), "TAKE_PROFIT", True, is_live, client, filters, trades_log)
+                elif pos["bars_held"] >= max_hold:
+                    self._close_fut("RANGE_GRID", self.grid_positions, sym, snap["close"] * (1.0 + SLIPPAGE_RATE), "XS_REBAL" if is_xs else "TIME_STOP", False, is_live, client, filters, trades_log)
 
         if self.arb_pos is not None:
             sym = self.arb_pos["symbol"]
@@ -2885,6 +3177,7 @@ class V21PortfolioLedger:
 
         blacklist = set(decision.blacklist)
         scale = dd_res.scale_factor
+        eff_cap = max(cur_eq, capital_cap_usdt) if allow_compounding else capital_cap_usdt
         btc_snap = snapshots["BTCUSDT"]
 
         # 5A. DEFENSE_POOL: Opportunistic Funding Arb first, else Spot Core
@@ -2902,7 +3195,7 @@ class V21PortfolioLedger:
                     best_ann = ann
                     best_arb = sym
             if best_arb is not None:
-                self._open_arb(best_arb, snapshots, cur_eq, is_live, client, filters, capital_cap_usdt)
+                self._open_arb(best_arb, snapshots, cur_eq, is_live, client, filters, eff_cap)
 
         if btc_snap["close"] > btc_snap["ema300"] and len(self.spot_positions) < 2:
             d_eq = self.defense_equity(snapshots)
@@ -2911,7 +3204,7 @@ class V21PortfolioLedger:
                     continue
                 snap = snapshots[sym]
                 if snap["close"] > snap["ema60"] and snap["ema60"] > snap["ema300"]:
-                    self._open_spot(sym, snapshots, d_eq, scale, cur_eq, is_live, client, filters, capital_cap_usdt)
+                    self._open_spot(sym, snapshots, d_eq, scale, cur_eq, is_live, client, filters, eff_cap)
 
         # 5B. FUTURES_TREND entries (supports surgical preemption of stale >=12h, >=2.2*ATR pending orders)
         if decision.target_weights["FUTURES_TREND"] > 0.05 and (
@@ -2934,36 +3227,43 @@ class V21PortfolioLedger:
                     is_live,
                     client,
                     filters,
-                    capital_cap_usdt,
+                    eff_cap,
                     entry_mode=fut_entry_mode,
                     pullback_atr_mult=fut_pullback_atr_mult,
                     pullback_ttl_sec=fut_pullback_ttl_sec,
                     now_ts=now_ts,
+                    allow_compounding=allow_compounding,
                 )
 
-        # 5C. RANGE_GRID entries (T3g: TrendGuard + Passive Maker Limit)
-        if btc_snap["adx"] < 26.0 and (len(self.grid_positions) + len(self.pending_grid_orders)) < GRID_MAX_SLOTS and decision.target_weights["RANGE_GRID"] > 0.05:
+        # 5C. RANGE_GRID sleeve: V2.3 Market-Neutral Vol-Parity XS_LS_V2 (replaces bleeding classic RSI grid)
+        if decision.target_weights["RANGE_GRID"] > 0.05:
             g_eq = self.grid_equity(snapshots)
-            for sym in RANGE_GRID_UNIVERSE:
-                if (
-                    sym in blacklist
-                    or sym in self.grid_positions
-                    or sym in self.pending_grid_orders
-                    or sym in self.fut_positions
-                    or sym in self.pending_fut_orders
-                    or (len(self.grid_positions) + len(self.pending_grid_orders)) >= GRID_MAX_SLOTS
-                ):
-                    continue
-                snap = snapshots[sym]
-                if snap["adx"] >= 22.0:
-                    continue
-                side = 0
-                if snap["rsi"] < 30.0 and snap["close"] < snap["ema20"] - 1.5 * snap["atr"] and snap["close"] > snap["ema300"] * 0.92 and _grid_trend_guard_allows(1, snap, btc_snap):
-                    side = 1
-                elif snap["rsi"] > 70.0 and snap["close"] > snap["ema20"] + 1.5 * snap["atr"] and snap["close"] < snap["ema300"] * 1.08 and _grid_trend_guard_allows(-1, snap, btc_snap):
-                    side = -1
-                if side != 0:
-                    self._open_grid(sym, side, snapshots, g_eq, scale, cur_eq, is_live, client, filters, capital_cap_usdt, now_ts=now_ts)
+            if XS_LS_V2_ENABLED and not self.grid_positions and not self.pending_grid_orders:
+                self._open_xs_ls_pair(
+                    snapshots, g_eq, scale, cur_eq, blacklist, is_live, client, filters, eff_cap,
+                    allow_compounding=allow_compounding,
+                )
+            elif GRID_CLASSIC_ENABLED and btc_snap["adx"] < 26.0 and (len(self.grid_positions) + len(self.pending_grid_orders)) < GRID_MAX_SLOTS:
+                for sym in RANGE_GRID_UNIVERSE:
+                    if (
+                        sym in blacklist
+                        or sym in self.grid_positions
+                        or sym in self.pending_grid_orders
+                        or sym in self.fut_positions
+                        or sym in self.pending_fut_orders
+                        or (len(self.grid_positions) + len(self.pending_grid_orders)) >= GRID_MAX_SLOTS
+                    ):
+                        continue
+                    snap = snapshots[sym]
+                    if snap["adx"] >= 22.0:
+                        continue
+                    side = 0
+                    if snap["rsi"] < 30.0 and snap["close"] < snap["ema20"] - 1.5 * snap["atr"] and snap["close"] > snap["ema300"] * 0.92 and _grid_trend_guard_allows(1, snap, btc_snap):
+                        side = 1
+                    elif snap["rsi"] > 70.0 and snap["close"] > snap["ema20"] + 1.5 * snap["atr"] and snap["close"] < snap["ema300"] * 1.08 and _grid_trend_guard_allows(-1, snap, btc_snap):
+                        side = -1
+                    if side != 0:
+                        self._open_grid(sym, side, snapshots, g_eq, scale, cur_eq, is_live, client, filters, eff_cap, now_ts=now_ts)
 
         return {"equity": self.total_equity(snapshots), "dd_pct": dd_res.drawdown_pct, "cb_triggered": False}
 
@@ -3287,6 +3587,7 @@ class ShadowArena:
             fut_entry_mode=cfg.fut_entry_mode,
             fut_pullback_atr_mult=cfg.fut_pullback_atr_mult,
             fut_pullback_ttl_sec=cfg.fut_pullback_ttl_sec,
+            allow_compounding=cfg.allow_compounding,
         )
         try:
             res_c = gc.step_cycle(
@@ -3300,6 +3601,7 @@ class ShadowArena:
                 fut_entry_mode=cfg.fut_entry_mode,
                 fut_pullback_atr_mult=cfg.fut_pullback_atr_mult,
                 fut_pullback_ttl_sec=cfg.fut_pullback_ttl_sec,
+                allow_compounding=cfg.allow_compounding,
             )
         except Exception:
             self._append_jsonl("trades.jsonl", trades_log)
@@ -3497,6 +3799,7 @@ class ShadowArena:
                         fut_pullback_atr_mult=cfg.fut_pullback_atr_mult,
                         fut_pullback_ttl_sec=cfg.fut_pullback_ttl_sec,
                         now_ts=eff_now_ts,
+                        allow_compounding=cfg.allow_compounding,
                     )
                     for e in rt_ev:
                         events.append(f"{grp_key}:{e}")

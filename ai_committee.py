@@ -22,6 +22,21 @@ DEFAULT_GEMINI_FALLBACK_MODELS = (
     "gemini-3.1-flash-lite",
 )
 
+# Per-model 429 rate-limit backoff registry (seconds epoch until retry allowed)
+_MODEL_429_COOLDOWN_UNTIL: dict[str, float] = {}
+MODEL_429_COOLDOWN_SEC = 600.0
+
+
+def reset_model_rate_limit_cache() -> None:
+    """Clear per-model 429 backoff state (used in tests or manual resets)."""
+    _MODEL_429_COOLDOWN_UNTIL.clear()
+
+
+def get_model_rate_limit_status(now_ts: float | None = None) -> dict[str, int]:
+    """Return remaining cooldown seconds for rate-limited Gemini models."""
+    now = time.time() if now_ts is None else float(now_ts)
+    return {m: int(until - now) for m, until in _MODEL_429_COOLDOWN_UNTIL.items() if until > now}
+
 
 def fetch_fear_and_greed() -> dict[str, Any] | None:
     """Fetch public crypto Fear & Greed index; return None cleanly on failure."""
@@ -97,7 +112,7 @@ def summarize_intel_events(
             st["count"] += 1
             st["total_usd"] = round(float(st["total_usd"]) + amt, 0)
 
-        if idx < 15:
+        if len(recent_top15) < 8 and (cat != "ONCHAIN_WHALE" or len(recent_top15) < 3):
             recent_top15.append({
                 "ts": ev.get("ts"),
                 "category": cat,
@@ -105,8 +120,8 @@ def summarize_intel_events(
                 "symbol": sym,
                 "bias": ev.get("bias"),
                 "amount_usd": round(amt, 0),
-                "title": title[:100],
-                "detail": detail[:120],
+                "title": title[:90],
+                "detail": detail[:90],
             })
 
     repeated_noise = sorted(
@@ -161,7 +176,7 @@ def build_market_digest(
         r24s.append(r24_v)
         r7s.append(r7_v)
         r14s.append(r14_v)
-        coins_compact[sym] = {
+        coin_entry: dict[str, Any] = {
             "px": round(snap["close"], 4),
             "ema60": round(snap.get("ema60", snap["close"]), 4),
             "r24h": r24_v,
@@ -174,6 +189,20 @@ def build_market_digest(
             "atr_pct": round(snap["atr_pct"] * 100, 2),
             "fund7d_ann": round(snap["funding_7d_ann"] * 100, 1),
         }
+        df = snap.get("deriv_factor")
+        if isinstance(df, dict):
+            coin_entry["oi_chg"] = df.get("oi_chg_pct", 0.0)
+            coin_entry["taker_bs"] = df.get("taker_bs_ratio", 1.0)
+            if df.get("global_ls_ratio") is not None:
+                coin_entry["global_ls"] = df.get("global_ls_ratio")
+            if df.get("top_pos_ls_ratio") is not None:
+                coin_entry["top_pos_ls"] = df.get("top_pos_ls_ratio")
+            if df.get("oi_flush"):
+                coin_entry["oi_flush"] = True
+            sq_r = str(df.get("squeeze_risk", "NONE") or "NONE")
+            if sq_r != "NONE":
+                coin_entry["squeeze_risk"] = sq_r
+        coins_compact[sym] = coin_entry
 
     n_coins = max(len(coins_compact), 1)
     market_breadth = {
@@ -290,10 +319,10 @@ def consult_gemini_committee(
     prompt = (
         "You are an institutional crypto Investment Committee (Bull Researcher vs Bear Researcher vs Portfolio Chair) "
         f"managing a {cfg.bot_capital_cap_usdt:.0f} USDT 3-sleeve portfolio aiming toward ~3%/month with strict drawdown control.\n"
-        "Portfolio Sleeves & Hard Bounds (sum must equal 1.0; T3g Baseline: DEFENSE=0.10, FUTURES_TREND=0.75, RANGE_GRID=0.15):\n"
+        "Portfolio Sleeves & Hard Bounds (sum must equal 1.0; V2.3 Baseline: DEFENSE=0.15, FUTURES_TREND=0.65, RANGE_GRID=0.20):\n"
         "- DEFENSE_POOL (0.10-0.85): Spot Core (BNB/BTC/ETH/SOL slow E60>E300 trend + 5.0xATR trail) + Funding Arb (>14% APY) + USDT cash buffer.\n"
-        "- FUTURES_TREND (0.00-0.80): Bidirectional Perp Trend (max 3 slots, Option A 1.0xATR pullback limit, TP1 50%@6.0ATR + BE, Stag36 time-stop, C1_EMA60_Floor & 3.2xATR trail).\n"
-        "- RANGE_GRID (0.00-0.35): Low-ADX passive Maker limit mean-reversion grid with bull/crash TrendGuard.\n\n"
+        "- FUTURES_TREND (0.00-0.80): Bidirectional Perp Trend (max 3 slots, 1.65x vol-parity sizing, 0.70xATR pullback + Donchian-20 waterfall immediate breakout + 2.0xATR drift-cancel, TP1 50%@6.0ATR + BE, Stag36, C1_EMA60_Floor & 3.2xATR trail).\n"
+        "- RANGE_GRID (0.00-0.35): V2.3 Market-Neutral Vol-Parity Cross-Sectional L/S Pair (7d/14d blended relative strength, 18-bar hold, 3.0xATR stop).\n\n"
         "Critical Operational Rules (Analyze Direction Before Any Close/Risk-Off!):\n"
         "1. macro_override semantics & Exact Conditions to Flatten vs Hold:\n"
         "   ALWAYS determine whether `intel_summary.breaking_news` is BEARISH, BULLISH, or EXCHANGE_OUTAGE, and compare its direction against `open_positions_detail` (`LONG` vs `SHORT`):\n"
@@ -310,7 +339,7 @@ def consult_gemini_committee(
         "Debate Bull vs Bear thoroughly internally, then output ONLY valid JSON with exact keys:\n"
         '{"regime_assessment":"RISK_ON|CHOPPY|RISK_OFF",'
         '"macro_override":"NONE|DEFENSIVE|RISK_OFF",'
-        '"target_weights":{"DEFENSE_POOL":0.10,"FUTURES_TREND":0.75,"RANGE_GRID":0.15},'
+        '"target_weights":{"DEFENSE_POOL":0.15,"FUTURES_TREND":0.65,"RANGE_GRID":0.20},'
         '"blacklist":[],'
         '"confidence":0.0,'
         '"reasoning_summary":"使用简体中文撰写200-350字深度研判纪要，必须按以下四段结构化给出并引用真实数字：【盘面结构】...【链上与宏观】说明突发消息属于利空/利多/流动性风险...【多空对抗】明确对比消息方向与当前多空持仓方向是否顺势，阐明何时应平仓 vs 继续持仓...【持仓与权重】..."}\n\n'
@@ -324,10 +353,14 @@ def consult_gemini_committee(
     if transport is not None:
         candidates = [primary]
     else:
-        candidates = []
+        raw_candidates: list[str] = []
         for m in (primary, *DEFAULT_GEMINI_FALLBACK_MODELS):
-            if m and m not in candidates:
-                candidates.append(m)
+            if m and m not in raw_candidates:
+                raw_candidates.append(m)
+        now_ts = time.time()
+        ready = [m for m in raw_candidates if _MODEL_429_COOLDOWN_UNTIL.get(m, 0.0) <= now_ts]
+        # If every model is cooling down, still try primary once rather than hard-skipping
+        candidates = ready if ready else [raw_candidates[0]]
 
     errors: list[str] = []
     for model_id in candidates:
@@ -335,6 +368,7 @@ def consult_gemini_committee(
             raw_text, in_tok, out_tok = _call_gemini_raw(prompt, cfg, transport=transport, model_override=model_id)
             decision = parse_committee_json(raw_text)
             cost = compute_gemini_cost_usd(in_tok, out_tok, cfg)
+            _MODEL_429_COOLDOWN_UNTIL.pop(model_id, None)
             return decision, {
                 "status": "OK",
                 "reason": (f"模型: {model_id}" if model_id == primary else f"备援模型: {model_id}"),
@@ -344,7 +378,12 @@ def consult_gemini_committee(
                 "cost_usd": cost,
             }
         except (urllib.error.URLError, urllib.error.HTTPError, ValueError, KeyError, json.JSONDecodeError, Exception) as exc:
-            errors.append(f"{model_id}:{type(exc).__name__}:{str(exc)[:60]}")
+            err_str = str(exc)
+            if isinstance(exc, urllib.error.HTTPError) and getattr(exc, "code", None) == 429:
+                _MODEL_429_COOLDOWN_UNTIL[model_id] = time.time() + MODEL_429_COOLDOWN_SEC
+            elif "429" in err_str or "Too Many Requests" in err_str:
+                _MODEL_429_COOLDOWN_UNTIL[model_id] = time.time() + MODEL_429_COOLDOWN_SEC
+            errors.append(f"{model_id}:{type(exc).__name__}:{err_str[:60]}")
             continue
 
     return (

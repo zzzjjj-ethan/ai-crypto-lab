@@ -807,3 +807,68 @@ class BinanceClient:
             "asset": "USDT",
             "amount": float(amt_str),
         }
+
+    # --- Futures Derivatives Public Factor Endpoints ---
+
+    def get_futures_open_interest_hist(self, symbol: str, period: str = "1h", limit: int = 5) -> list[dict[str, Any]]:
+        """Fetch historical USD-M Futures Open Interest statistics (public, no auth)."""
+        qs = urllib.parse.urlencode({"symbol": symbol.upper(), "period": period, "limit": int(limit)})
+        resp = self._request("GET", f"{FUTURES_HOST}/futures/data/openInterestHist?{qs}")
+        return list(resp) if isinstance(resp, list) else []
+
+    def get_futures_taker_long_short_ratio(self, symbol: str, period: str = "1h", limit: int = 2) -> list[dict[str, Any]]:
+        """Fetch USD-M Futures Taker Buy/Sell Volume Ratio (public, no auth)."""
+        qs = urllib.parse.urlencode({"symbol": symbol.upper(), "period": period, "limit": int(limit)})
+        resp = self._request("GET", f"{FUTURES_HOST}/futures/data/takerlongshortRatio?{qs}")
+        return list(resp) if isinstance(resp, list) else []
+
+    def get_futures_global_long_short_account_ratio(
+        self, symbol: str, period: str = "1h", limit: int = 2
+    ) -> list[dict[str, Any]]:
+        """Fetch USD-M Futures Global Long/Short Account Ratio (retail crowd sentiment, public)."""
+        qs = urllib.parse.urlencode({"symbol": symbol.upper(), "period": period, "limit": int(limit)})
+        resp = self._request("GET", f"{FUTURES_HOST}/futures/data/globalLongShortAccountRatio?{qs}")
+        return list(resp) if isinstance(resp, list) else []
+
+    def get_futures_top_long_short_position_ratio(
+        self, symbol: str, period: str = "1h", limit: int = 2
+    ) -> list[dict[str, Any]]:
+        """Fetch USD-M Futures Top Trader Long/Short Position Ratio (whale/smart-money positioning, public)."""
+        qs = urllib.parse.urlencode({"symbol": symbol.upper(), "period": period, "limit": int(limit)})
+        resp = self._request("GET", f"{FUTURES_HOST}/futures/data/topLongShortPositionRatio?{qs}")
+        return list(resp) if isinstance(resp, list) else []
+
+    # --- Futures User Data Stream ListenKey Lifecycle ---
+
+    def create_futures_listen_key(self) -> str:
+        """Request a USD-M Futures User Data Stream listenKey (API key header, unsigned)."""
+        if not self.cfg.binance_api_key:
+            raise ValueError("Missing BINANCE_API_KEY for listenKey")
+        resp = self._request(
+            "POST",
+            f"{FUTURES_HOST}/fapi/v1/listenKey",
+            headers={"X-MBX-APIKEY": self.cfg.binance_api_key},
+        )
+        return str((resp or {}).get("listenKey") or "") if isinstance(resp, dict) else ""
+
+    def keepalive_futures_listen_key(self, listen_key: str) -> Any:
+        """Extend USD-M Futures User Data Stream listenKey by 60 minutes."""
+        if not self.cfg.binance_api_key:
+            raise ValueError("Missing BINANCE_API_KEY for listenKey keepalive")
+        qs = urllib.parse.urlencode({"listenKey": listen_key})
+        return self._request(
+            "PUT",
+            f"{FUTURES_HOST}/fapi/v1/listenKey?{qs}",
+            headers={"X-MBX-APIKEY": self.cfg.binance_api_key},
+        )
+
+    def close_futures_listen_key(self, listen_key: str) -> Any:
+        """Close an active USD-M Futures User Data Stream listenKey."""
+        if not self.cfg.binance_api_key:
+            return None
+        qs = urllib.parse.urlencode({"listenKey": listen_key})
+        return self._request(
+            "DELETE",
+            f"{FUTURES_HOST}/fapi/v1/listenKey?{qs}",
+            headers={"X-MBX-APIKEY": self.cfg.binance_api_key},
+        )

@@ -20,6 +20,18 @@ from config import (
     SYMBOLS,
 )
 from indicators import adx, atr, ema, max_drawdown, monthly_returns, realized_vol, rsi, sharpe_ratio
+from core.signals import (
+    compute_fut_initial_stop,
+    compute_fut_pullback_limit,
+    compute_vol_scaled_slot_notional,
+    filter_candidates_by_correlation,
+    grid_trend_guard_allows,
+    is_futures_waterfall_breakout,
+    is_pending_order_drifted,
+    score_futures_trend_candidate,
+    select_cross_sectional_ls_pair,
+    select_vol_neutral_xs_ls_pair,
+)
 
 SLEEVE_NAMES = ("SPOT_CORE", "FUTURES_TREND", "RANGE_GRID", "FUNDING_ARB")
 DEFAULT_SLEEVE_WEIGHTS = {
@@ -27,6 +39,18 @@ DEFAULT_SLEEVE_WEIGHTS = {
     "FUTURES_TREND": 0.45,
     "RANGE_GRID": 0.25,
     "FUNDING_ARB": 0.10,
+}
+T3G_SLEEVE_WEIGHTS = {
+    "SPOT_CORE": 0.10,
+    "FUTURES_TREND": 0.75,
+    "RANGE_GRID": 0.15,
+    "FUNDING_ARB": 0.00,
+}
+V23_SLEEVE_WEIGHTS = {
+    "SPOT_CORE": 0.15,
+    "FUTURES_TREND": 0.65,
+    "RANGE_GRID": 0.20,
+    "FUNDING_ARB": 0.00,
 }
 
 SPOT_CORE_UNIVERSE = ("BNBUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT")
@@ -72,6 +96,100 @@ class V2Params:
     fut_universe: tuple[str, ...] | None = None
     grid_universe: tuple[str, ...] | None = None
     arb_universe: tuple[str, ...] | None = None
+    # T3g live-parity parameters (default off to preserve legacy V2.0 tests)
+    spot_slow_e300: bool = False
+    fut_max_positions: int = 2
+    fut_max_gross_mult: float = 1.80
+    fut_pullback_atr: float = 0.0
+    fut_pullback_ttl_bars: int = 6
+    fut_tp1_atr: float = 0.0
+    fut_stag_bars: int = 0
+    fut_stag_min_atr: float = 1.2
+    grid_maker_entry: bool = False
+    grid_maker_ttl_bars: int = 3
+    grid_trend_guard: bool = False
+    # V2.2 / V2.3 Alpha & causal execution upgrades
+    fut_corr_dedup_max: float = 1.0
+    fut_corr_lookback: int = 42
+    fut_vol_parity: bool = False
+    fut_funding_crowd_strength: float = 0.0
+    fut_funding_crowd_thresh: float = 0.25
+    fut_drift_cancel_atr: float = 0.0
+    fut_waterfall_imm: bool = False
+    fut_waterfall_body_atr: float = 1.2
+    fut_waterfall_vol_mult: float = 1.5
+    grid_classic_enabled: bool = True
+    xs_ls_enabled: bool = False
+    xs_ls_vol_neutral: bool = False
+    xs_ls_blend_7d14d: bool = False
+    xs_ls_notional_frac: float = 0.20
+    xs_ls_min_spread: float = 0.12
+    xs_ls_hold_bars: int = 18
+    xs_ls_stop_atr: float = 2.5
+
+    @classmethod
+    def t3g(cls, **overrides: Any) -> V2Params:
+        """Return legacy T3g V2.1/V2.2 parameter preset."""
+        base: dict[str, Any] = {
+            "spot_atr_mult": 5.0,
+            "spot_slow_e300": True,
+            "fut_max_positions": 3,
+            "fut_max_gross_mult": 2.00,
+            "fut_pullback_atr": 1.0,
+            "fut_pullback_ttl_bars": 6,
+            "fut_tp1_atr": 6.0,
+            "fut_stag_bars": 36,
+            "fut_stag_min_atr": 1.2,
+            "grid_maker_entry": True,
+            "grid_maker_ttl_bars": 3,
+            "grid_trend_guard": True,
+        }
+        base.update(overrides)
+        return cls(**base)
+
+    @classmethod
+    def v23(cls, **overrides: Any) -> V2Params:
+        """Return strict-causal 6-phase validated V2.3 live-parity preset.
+
+        Upgrades over T3g:
+        - 4H live-parity scanning (`fut_rebal_bars=1`), `0.70*ATR` pullback + `2.0*ATR` drift-cancel
+        - Trend-aligned Donchian-20 expansion immediate breakout (`fut_waterfall_imm=True`)
+        - Inverse-vol slot sizing (`fut_vol_parity=True`, `fut_max_gross_mult=1.65`)
+        - Disables bleeding classic RSI grid (`grid_classic_enabled=False`) in favor of
+          vol-neutral 7d/14d blended market-neutral `XS_LS_V2` pair (`20%` sleeve).
+        """
+        base: dict[str, Any] = {
+            "spot_atr_mult": 5.0,
+            "spot_slow_e300": True,
+            "fut_rebal_bars": 1,
+            "fut_max_positions": 3,
+            "fut_max_gross_mult": 1.65,
+            "fut_pullback_atr": 0.70,
+            "fut_pullback_ttl_bars": 6,
+            "fut_drift_cancel_atr": 2.0,
+            "fut_waterfall_imm": True,
+            "fut_waterfall_body_atr": 1.2,
+            "fut_waterfall_vol_mult": 1.5,
+            "fut_vol_parity": True,
+            "fut_funding_crowd_strength": 0.35,
+            "fut_funding_crowd_thresh": 0.25,
+            "fut_tp1_atr": 6.0,
+            "fut_stag_bars": 36,
+            "fut_stag_min_atr": 1.2,
+            "grid_classic_enabled": False,
+            "grid_maker_entry": True,
+            "grid_maker_ttl_bars": 3,
+            "grid_trend_guard": True,
+            "xs_ls_enabled": True,
+            "xs_ls_vol_neutral": True,
+            "xs_ls_blend_7d14d": True,
+            "xs_ls_notional_frac": 0.55,
+            "xs_ls_min_spread": 0.14,
+            "xs_ls_hold_bars": 18,
+            "xs_ls_stop_atr": 3.0,
+        }
+        base.update(overrides)
+        return cls(**base)
 
 
 @dataclass
@@ -163,6 +281,20 @@ class _FutPos:
     stop_price: float
     highest_high: float
     lowest_low: float
+    entry_atr: float = 0.0
+    tp1_done: bool = False
+
+
+@dataclass
+class _PendingFutOrder:
+    symbol: str
+    side: int
+    notional: float
+    limit_price: float
+    created_bar: int
+    expires_bar: int
+    signal_atr: float
+    signal_ema60: float
 
 
 @dataclass
@@ -174,6 +306,18 @@ class _RangePos:
     entry_bar: int
     entry_fee: float
     stop_price: float
+    tp_price: float
+
+
+@dataclass
+class _PendingGridOrder:
+    symbol: str
+    side: int
+    notional: float
+    limit_price: float
+    created_bar: int
+    expires_bar: int
+    signal_atr: float
     tp_price: float
 
 
@@ -192,12 +336,23 @@ class _ArbPos:
 def precompute_indicators(
     aligned_klines: dict[str, dict[str, list[float]]],
 ) -> dict[str, dict[str, list[float | None]]]:
-    """Precompute causal technical indicators across all symbols."""
+    """Precompute strictly causal technical indicators across all symbols."""
     ind: dict[str, dict[str, list[float | None]]] = {}
     for sym, d in aligned_klines.items():
         closes = d["close"]
         highs = d["high"]
         lows = d["low"]
+        vols = d.get("volume") or [0.0] * len(closes)
+        n = len(closes)
+        don_hi20: list[float | None] = [None] * n
+        don_lo20: list[float | None] = [None] * n
+        vol_ratio20: list[float | None] = [None] * n
+        for i in range(20, n):
+            # Strictly prior 20 bars [i-20 .. i-1] so breakout test at bar i is zero-lookahead
+            don_hi20[i] = max(highs[i - 20 : i])
+            don_lo20[i] = min(lows[i - 20 : i])
+            avg_v = sum(vols[i - 20 : i]) / 20.0
+            vol_ratio20[i] = (vols[i] / avg_v) if avg_v > 0 else 1.0
         ind[sym] = {
             "ema20": ema(closes, 20),
             "ema60": ema(closes, 60),
@@ -207,6 +362,9 @@ def precompute_indicators(
             "adx": adx(highs, lows, closes, 14),
             "rsi": rsi(closes, 14),
             "vol": realized_vol(closes, 84),
+            "don_hi20": don_hi20,
+            "don_lo20": don_lo20,
+            "vol_ratio20": vol_ratio20,
         }
     return ind
 
@@ -281,11 +439,13 @@ class _SpotCoreSleeve:
             l = klines[sym]["low"][bar]
             c = klines[sym]["close"][bar]
             e120 = ind[sym]["ema120"][bar]
+            e300 = ind[sym]["ema300"][bar]
             cur_atr = ind[sym]["atr"][bar]
+            exit_ma = e300 if self.p.spot_slow_e300 else e120
 
             if l <= pos.stop_price:
                 self._close_pos(sym, min(o, pos.stop_price) * (1.0 - self.slip), bar, timestamps[bar], timestamps, "STOP_LOSS")
-            elif e120 is not None and c < e120:
+            elif exit_ma is not None and c < exit_ma:
                 self._close_pos(sym, c * (1.0 - self.slip), bar, timestamps[bar], timestamps, "TREND_EXIT")
             else:
                 pos.highest_high = max(pos.highest_high, h)
@@ -319,7 +479,7 @@ class _SpotCoreSleeve:
             cur_atr = ind[sym]["atr"][bar]
             if None in (e60, e120, e300, cur_atr):
                 continue
-            if c > e60 and e60 > e120 and c > e300:
+            if (c > e60 and e60 > e300 and c > e300) if self.p.spot_slow_e300 else (c > e60 and e60 > e120 and c > e300):
                 alloc = min(sl_eq * 0.48 * scale_factor, self.cash)
                 notional = alloc / (1.0 + self.spot_fee)
                 if notional < SPOT_MIN_NOTIONAL.get(sym, 10.0):
@@ -362,13 +522,19 @@ class _FuturesTrendSleeve:
         self.cash = initial_cash
         self.p = params
         self.perp_fee = PERP_FEE_RATE * params.fee_multiplier
+        self.maker_fee = PERP_MAKER_FEE_RATE * params.fee_multiplier
         self.slip = SLIPPAGE_RATE * params.slip_multiplier
         self.universe = params.fut_universe if params.fut_universe is not None else FUTURES_TREND_UNIVERSE
         self.rebalance_net = 0.0
         self.positions: dict[str, _FutPos] = {}
+        self.pending_orders: dict[str, _PendingFutOrder] = {}
         self.trades: list[V2TradeRecord] = []
         self.fees_paid = 0.0
         self.funding_net = 0.0
+        self.funding_7d_ann_by_sym: dict[str, float] = {}
+        self.pending_created_count: int = 0
+        self.pending_filled_count: int = 0
+        self.pending_expired_count: int = 0
 
     def open_notional(self, bar: int, klines: dict[str, dict[str, list[float]]]) -> float:
         return sum(p.qty * klines[s]["close"][bar] for s, p in self.positions.items())
@@ -389,7 +555,7 @@ class _FuturesTrendSleeve:
         pos = self.positions.get(sym)
         if pos is None:
             return
-        cf = -pos.side * pos.qty * klines[sym]["close"][bar] * rate
+        cf = -pos.side * pos.qty * klines[sym]["open"][bar] * rate
         self.cash += cf
         self.funding_net += cf
 
@@ -419,6 +585,134 @@ class _FuturesTrendSleeve:
             )
         )
 
+    def _partial_close_tp1(
+        self, sym: str, fill_px: float, bar: int, ts: int, timestamps: list[int]
+    ) -> None:
+        pos = self.positions[sym]
+        close_qty = pos.qty * 0.5
+        if close_qty <= 0:
+            return
+        raw_pnl = pos.side * close_qty * (fill_px - pos.entry_price)
+        fee = close_qty * fill_px * self.maker_fee
+        self.cash += raw_pnl - fee
+        self.fees_paid += fee
+        half_entry_fee = pos.entry_fee * 0.5
+        pos.qty -= close_qty
+        pos.entry_fee -= half_entry_fee
+        pos.tp1_done = True
+        # Move stop to breakeven (+ tiny fee buffer)
+        if pos.side == 1:
+            pos.stop_price = max(pos.stop_price, pos.entry_price * 1.001)
+        else:
+            pos.stop_price = min(pos.stop_price, pos.entry_price * 0.999)
+        self.trades.append(
+            V2TradeRecord(
+                symbol=sym,
+                sleeve=self.name,
+                side="LONG" if pos.side == 1 else "SHORT",
+                entry_bar=pos.entry_bar,
+                exit_bar=bar,
+                entry_ts=timestamps[pos.entry_bar],
+                exit_ts=ts,
+                entry_price=pos.entry_price,
+                exit_price=fill_px,
+                notional=close_qty * pos.entry_price,
+                pnl_usdt=raw_pnl - half_entry_fee - fee,
+                fees_usdt=half_entry_fee + fee,
+                exit_reason="TP1_PARTIAL",
+            )
+        )
+
+    def _fill_pending_orders_intrabar(
+        self,
+        bar: int,
+        klines: dict[str, dict[str, list[float]]],
+        ind: dict[str, dict[str, list[float | None]]],
+    ) -> set[str]:
+        """Strictly causal intrabar fill of resting pullback limits; returns symbols filled on `bar`."""
+        if not self.pending_orders:
+            return set()
+        filled_now: set[str] = set()
+        for sym in list(self.pending_orders.keys()):
+            po = self.pending_orders[sym]
+            if bar <= po.created_bar:
+                continue
+            if bar > po.expires_bar or sym in self.positions:
+                self.pending_orders.pop(sym, None)
+                self.pending_expired_count += 1
+                continue
+            h = klines[sym]["high"][bar]
+            l = klines[sym]["low"][bar]
+            o = klines[sym]["open"][bar]
+            c = klines[sym]["close"][bar]
+            e20 = ind[sym]["ema20"][bar]
+            e60 = ind[sym]["ema60"][bar]
+
+            # CAUSAL ORDER: a resting limit order sits on the exchange orderbook during bar `bar`.
+            # Check intrabar touch FIRST; never use bar-end close/EMA to retroactively cancel a touched order!
+            touched = (l <= po.limit_price) if po.side == 1 else (h >= po.limit_price)
+            if not touched:
+                # Only if untouched during the entire bar, cancel at bar close if trend flipped or market drifted away.
+                if e20 is not None and e60 is not None:
+                    if (po.side == 1 and c < e60 and e20 < e60) or (po.side == -1 and c > e60 and e20 > e60):
+                        self.pending_orders.pop(sym, None)
+                        self.pending_expired_count += 1
+                        continue
+                if self.p.fut_drift_cancel_atr > 0.0:
+                    bar_atr = ind[sym]["atr"][bar] or po.signal_atr
+                    if bar_atr and is_pending_order_drifted(
+                        po.side, po.limit_price, c, float(bar_atr), max_drift_atr=self.p.fut_drift_cancel_atr
+                    ):
+                        self.pending_orders.pop(sym, None)
+                        self.pending_expired_count += 1
+                continue
+
+            self.pending_orders.pop(sym, None)
+            if len(self.positions) >= self.p.fut_max_positions:
+                self.pending_expired_count += 1
+                continue
+            fill_px = min(o, po.limit_price) if po.side == 1 else max(o, po.limit_price)
+            fee = po.notional * self.maker_fee
+            if fee >= self.cash:
+                continue
+            qty = po.notional / fill_px
+            self.cash -= fee
+            self.fees_paid += fee
+            self.pending_filled_count += 1
+            # CAUSAL INDICATORS: at intrabar fill time, only bar-1 (or signal-time) ATR/EMA60 are known!
+            prev_atr = ind[sym]["atr"][bar - 1] if bar > 0 else None
+            prev_e60 = ind[sym]["ema60"][bar - 1] if bar > 0 else None
+            cur_atr = prev_atr or po.signal_atr
+            cur_e60 = prev_e60 if prev_e60 is not None else po.signal_ema60
+            stop_px = compute_fut_initial_stop(
+                po.side,
+                fill_px,
+                float(cur_atr),
+                ema60=float(cur_e60) if cur_e60 else None,
+                init_atr=self.p.fut_init_atr,
+                ema60_floor_atr=self.p.fut_ema60_floor_atr,
+            )
+            if po.side == 1:
+                stop_px = max(stop_px, fill_px * 0.85)
+            else:
+                stop_px = min(stop_px, fill_px * 1.15)
+            # CAUSAL MFE INIT: never assume bar's favorable extreme (h for long, l for short) occurred after fill.
+            self.positions[sym] = _FutPos(
+                symbol=sym,
+                side=po.side,
+                qty=qty,
+                entry_price=fill_px,
+                entry_bar=bar,
+                entry_fee=fee,
+                stop_price=stop_px,
+                highest_high=max(fill_px, c),
+                lowest_low=min(fill_px, c),
+                entry_atr=float(cur_atr),
+                tp1_done=False,
+            )
+            filled_now.add(sym)
+        return filled_now
+
     def step_intrabar(
         self,
         bar: int,
@@ -426,6 +720,7 @@ class _FuturesTrendSleeve:
         klines: dict[str, dict[str, list[float]]],
         ind: dict[str, dict[str, list[float | None]]],
     ) -> None:
+        filled_now = self._fill_pending_orders_intrabar(bar, klines, ind)
         for sym in list(self.positions.keys()):
             pos = self.positions[sym]
             o = klines[sym]["open"][bar]
@@ -435,14 +730,27 @@ class _FuturesTrendSleeve:
             e20 = ind[sym]["ema20"][bar]
             e60 = ind[sym]["ema60"][bar]
             cur_atr = ind[sym]["atr"][bar]
+            just_filled = sym in filled_now
 
             if pos.side == 1:
                 if l <= pos.stop_price:
                     self._close_pos(sym, min(o, pos.stop_price) * (1.0 - self.slip), bar, timestamps[bar], timestamps, "STOP_LOSS")
                 elif e20 is not None and e60 is not None and c < e60 and e20 < e60:
                     self._close_pos(sym, c * (1.0 - self.slip), bar, timestamps[bar], timestamps, "TREND_FLIP")
-                else:
+                elif not just_filled:
                     pos.highest_high = max(pos.highest_high, h)
+                    ref_atr = pos.entry_atr if pos.entry_atr > 0 else (float(cur_atr) if cur_atr is not None else 0.0)
+                    # TP1 50% lock + BE stop
+                    if self.p.fut_tp1_atr > 0 and (not pos.tp1_done) and ref_atr > 0:
+                        tp1_px = pos.entry_price + self.p.fut_tp1_atr * ref_atr
+                        if h >= tp1_px:
+                            self._partial_close_tp1(sym, max(o, tp1_px), bar, timestamps[bar], timestamps)
+                    # Stag36 stagnation time-stop
+                    if self.p.fut_stag_bars > 0 and (bar - pos.entry_bar) >= self.p.fut_stag_bars and ref_atr > 0:
+                        mfe = pos.highest_high - pos.entry_price
+                        if mfe < self.p.fut_stag_min_atr * ref_atr:
+                            self._close_pos(sym, c * (1.0 - self.slip), bar, timestamps[bar], timestamps, "STAGNATION_EXIT")
+                            continue
                     if cur_atr is not None:
                         fav_move = pos.highest_high - pos.entry_price
                         if fav_move >= self.p.fut_trail_delay_atr * cur_atr:
@@ -452,8 +760,18 @@ class _FuturesTrendSleeve:
                     self._close_pos(sym, max(o, pos.stop_price) * (1.0 + self.slip), bar, timestamps[bar], timestamps, "STOP_LOSS")
                 elif e20 is not None and e60 is not None and c > e60 and e20 > e60:
                     self._close_pos(sym, c * (1.0 + self.slip), bar, timestamps[bar], timestamps, "TREND_FLIP")
-                else:
+                elif not just_filled:
                     pos.lowest_low = min(pos.lowest_low, l)
+                    ref_atr = pos.entry_atr if pos.entry_atr > 0 else (float(cur_atr) if cur_atr is not None else 0.0)
+                    if self.p.fut_tp1_atr > 0 and (not pos.tp1_done) and ref_atr > 0:
+                        tp1_px = pos.entry_price - self.p.fut_tp1_atr * ref_atr
+                        if l <= tp1_px:
+                            self._partial_close_tp1(sym, min(o, tp1_px), bar, timestamps[bar], timestamps)
+                    if self.p.fut_stag_bars > 0 and (bar - pos.entry_bar) >= self.p.fut_stag_bars and ref_atr > 0:
+                        mfe = pos.entry_price - pos.lowest_low
+                        if mfe < self.p.fut_stag_min_atr * ref_atr:
+                            self._close_pos(sym, c * (1.0 + self.slip), bar, timestamps[bar], timestamps, "STAGNATION_EXIT")
+                            continue
                     if cur_atr is not None:
                         fav_move = pos.entry_price - pos.lowest_low
                         if fav_move >= self.p.fut_trail_delay_atr * cur_atr:
@@ -468,16 +786,19 @@ class _FuturesTrendSleeve:
         klines: dict[str, dict[str, list[float]]],
         ind: dict[str, dict[str, list[float | None]]],
     ) -> None:
-        if bar >= n_bars - 1 or (bar - start_bar) % self.p.fut_rebal_bars != 0 or len(self.positions) >= 2:
+        max_slots = self.p.fut_max_positions
+        active_slots = len(self.positions) + len(self.pending_orders)
+        if bar >= n_bars - 1 or (bar - start_bar) % self.p.fut_rebal_bars != 0 or active_slots >= max_slots:
             return
         btc_c = klines["BTCUSDT"]["close"][bar]
         btc_e60 = ind["BTCUSDT"]["ema60"][bar]
         if btc_e60 is None:
             return
+        btc_snap = {"close": btc_c, "ema60": btc_e60}
 
         cands: list[tuple[float, int, str]] = []
         for sym in self.universe:
-            if sym not in klines or sym in self.positions:
+            if sym not in klines or sym in self.positions or sym in self.pending_orders:
                 continue
             c = klines[sym]["close"][bar]
             e20 = ind[sym]["ema20"][bar]
@@ -490,15 +811,48 @@ class _FuturesTrendSleeve:
             if None in (e20, e60, e300, cur_atr, dx, vol) or prev_c <= 0:
                 continue
             ret14 = (c / prev_c) - 1.0
-            if dx > self.p.fut_adx_min:
-                if c > e20 and e20 > e60 and c > e300 and btc_c > btc_e60 and ret14 > self.p.fut_ret14_min:
-                    cands.append((ret14 / max(vol, 0.10), 1, sym))
-                elif c < e20 and e20 < e60 and c < e300 and btc_c < btc_e60 and ret14 < -self.p.fut_ret14_min:
-                    cands.append((abs(ret14) / max(vol, 0.10), -1, sym))
+            snap = {
+                "close": c,
+                "ema20": e20,
+                "ema60": e60,
+                "ema300": e300,
+                "adx": dx,
+                "vol": vol,
+                "ret_14d": ret14,
+                "funding_7d_ann": self.funding_7d_ann_by_sym.get(sym, 0.0),
+            }
+            scored = score_futures_trend_candidate(
+                sym,
+                snap,
+                btc_snap,
+                adx_min=self.p.fut_adx_min,
+                ret14_min=self.p.fut_ret14_min,
+                funding_crowd_strength=self.p.fut_funding_crowd_strength,
+                funding_crowd_thresh=self.p.fut_funding_crowd_thresh,
+            )
+            if scored is not None:
+                cands.append((scored[0], scored[1], sym))
 
         cands.sort(reverse=True)
+        if self.p.fut_corr_dedup_max < 1.0 and cands:
+            lb = max(self.p.fut_corr_lookback, 12)
+            rets_map: dict[str, list[float]] = {}
+            all_syms = set(self.positions.keys()) | set(self.pending_orders.keys()) | {s for _, _, s in cands}
+            for s in all_syms:
+                cs = klines[s]["close"]
+                lo = max(1, bar - lb)
+                rets_map[s] = [(cs[k] / cs[k - 1]) - 1.0 for k in range(lo, bar + 1) if cs[k - 1] > 0]
+            active_syms = list(self.positions.keys()) + list(self.pending_orders.keys())
+            cands = filter_candidates_by_correlation(
+                cands,
+                active_syms,
+                rets_map,
+                max_corr=self.p.fut_corr_dedup_max,
+                max_picks=max_slots - active_slots,
+            )
+
         for _, side, sym in cands:
-            if len(self.positions) >= 2:
+            if len(self.positions) + len(self.pending_orders) >= max_slots:
                 break
             sl_eq = self.equity(bar, klines)
             if sl_eq <= 10.0:
@@ -506,13 +860,51 @@ class _FuturesTrendSleeve:
             c = klines[sym]["close"][bar]
             cur_atr = ind[sym]["atr"][bar]
             vol = ind[sym]["vol"][bar]
+            e60 = ind[sym]["ema60"][bar]
             assert cur_atr is not None and vol is not None
-            raw_frac = min(0.70, max(0.35, 0.55 * (0.60 / max(vol, 0.30))))
-            notional = sl_eq * raw_frac * scale_factor
-            max_add_notional = max(sl_eq * 1.80 - self.open_notional(bar, klines), 0.0)
+            if self.p.fut_vol_parity:
+                base_notional = sl_eq * (self.p.fut_max_gross_mult / max(max_slots, 1)) * 0.85 * scale_factor
+                notional = compute_vol_scaled_slot_notional(base_notional, vol, target_vol_ann=0.65)
+            else:
+                raw_frac = min(0.70, max(0.35, 0.55 * (0.60 / max(vol, 0.30))))
+                notional = sl_eq * raw_frac * scale_factor
+            pend_notional = sum(po.notional for po in self.pending_orders.values())
+            max_add_notional = max(sl_eq * self.p.fut_max_gross_mult - self.open_notional(bar, klines) - pend_notional, 0.0)
             notional = min(notional, max_add_notional)
             if notional < PERP_MIN_NOTIONAL.get(sym, 10.0):
                 continue
+
+            if self.p.fut_pullback_atr > 0.0:
+                bypass_waterfall = False
+                if self.p.fut_waterfall_imm:
+                    wf_snap = {
+                        "open": klines[sym]["open"][bar],
+                        "close": c,
+                        "atr": cur_atr,
+                        "don_hi20": (ind[sym].get("don_hi20") or [None] * n_bars)[bar],
+                        "don_lo20": (ind[sym].get("don_lo20") or [None] * n_bars)[bar],
+                        "vol_ratio20": (ind[sym].get("vol_ratio20") or [1.0] * n_bars)[bar],
+                    }
+                    bypass_waterfall = is_futures_waterfall_breakout(
+                        side,
+                        wf_snap,
+                        body_atr_mult=self.p.fut_waterfall_body_atr,
+                        vol_ratio_min=self.p.fut_waterfall_vol_mult,
+                    )
+                if not bypass_waterfall:
+                    limit_px = compute_fut_pullback_limit(side, c, cur_atr, atr_mult=self.p.fut_pullback_atr)
+                    self.pending_orders[sym] = _PendingFutOrder(
+                        symbol=sym,
+                        side=side,
+                        notional=notional,
+                        limit_price=limit_px,
+                        created_bar=bar,
+                        expires_bar=bar + self.p.fut_pullback_ttl_bars,
+                        signal_atr=cur_atr,
+                        signal_ema60=float(e60) if e60 is not None else c,
+                    )
+                    self.pending_created_count += 1
+                    continue
 
             ep = c * (1.0 + self.slip * side)
             qty = notional / ep
@@ -521,17 +913,18 @@ class _FuturesTrendSleeve:
                 continue
             self.cash -= fee
             self.fees_paid += fee
-            e60 = ind[sym]["ema60"][bar]
+            stop_px = compute_fut_initial_stop(
+                side,
+                ep,
+                cur_atr,
+                ema60=e60 if (e60 is not None and self.p.fut_ema60_floor_atr > 0) else None,
+                init_atr=self.p.fut_init_atr,
+                ema60_floor_atr=self.p.fut_ema60_floor_atr,
+            )
             if side == 1:
-                base = ep - self.p.fut_init_atr * cur_atr
-                if e60 is not None and self.p.fut_ema60_floor_atr > 0:
-                    base = min(base, e60 - self.p.fut_ema60_floor_atr * cur_atr)
-                stop_px = max(base, ep * 0.85)
+                stop_px = max(stop_px, ep * 0.85)
             else:
-                base = ep + self.p.fut_init_atr * cur_atr
-                if e60 is not None and self.p.fut_ema60_floor_atr > 0:
-                    base = max(base, e60 + self.p.fut_ema60_floor_atr * cur_atr)
-                stop_px = min(base, ep * 1.15)
+                stop_px = min(stop_px, ep * 1.15)
             self.positions[sym] = _FutPos(
                 symbol=sym,
                 side=side,
@@ -542,11 +935,14 @@ class _FuturesTrendSleeve:
                 stop_price=stop_px,
                 highest_high=ep,
                 lowest_low=ep,
+                entry_atr=cur_atr,
+                tp1_done=False,
             )
 
     def liquidate_all(
         self, bar: int, timestamps: list[int], klines: dict[str, dict[str, list[float]]], reason: str
     ) -> None:
+        self.pending_orders.clear()
         for sym in list(self.positions.keys()):
             pos = self.positions[sym]
             fill = klines[sym]["close"][bar] * (1.0 - self.slip * pos.side)
@@ -569,17 +965,24 @@ class _RangeGridSleeve:
         self.universe = params.grid_universe if params.grid_universe is not None else RANGE_GRID_UNIVERSE
         self.rebalance_net = 0.0
         self.positions: dict[str, _RangePos] = {}
+        self.pending_orders: dict[str, _PendingGridOrder] = {}
+        self.xs_positions: dict[str, _RangePos] = {}
         self.trades: list[V2TradeRecord] = []
         self.fees_paid = 0.0
         self.funding_net = 0.0
 
     def open_notional(self, bar: int, klines: dict[str, dict[str, list[float]]]) -> float:
-        return sum(p.qty * klines[s]["close"][bar] for s, p in self.positions.items())
+        return sum(p.qty * klines[s]["close"][bar] for s, p in self.positions.items()) + sum(
+            p.qty * klines[s]["close"][bar] for s, p in self.xs_positions.items()
+        )
 
     def unrealized(self, bar: int, klines: dict[str, dict[str, list[float]]]) -> float:
         return sum(
             p.side * p.qty * (klines[s]["close"][bar] - p.entry_price)
             for s, p in self.positions.items()
+        ) + sum(
+            p.side * p.qty * (klines[s]["close"][bar] - p.entry_price)
+            for s, p in self.xs_positions.items()
         )
 
     def equity(self, bar: int, klines: dict[str, dict[str, list[float]]]) -> float:
@@ -589,12 +992,13 @@ class _RangeGridSleeve:
         return 0.55 * self.open_notional(bar, klines) - self.unrealized(bar, klines)
 
     def settle_funding(self, sym: str, rate: float, bar: int, klines: dict[str, dict[str, list[float]]]) -> None:
-        pos = self.positions.get(sym)
-        if pos is None:
-            return
-        cf = -pos.side * pos.qty * klines[sym]["close"][bar] * rate
-        self.cash += cf
-        self.funding_net += cf
+        for pdict in (self.positions, self.xs_positions):
+            pos = pdict.get(sym)
+            if pos is None:
+                continue
+            cf = -pos.side * pos.qty * klines[sym]["open"][bar] * rate
+            self.cash += cf
+            self.funding_net += cf
 
     def _close_pos(
         self,
@@ -605,8 +1009,10 @@ class _RangeGridSleeve:
         timestamps: list[int],
         reason: str,
         is_maker: bool,
+        pdict: dict[str, _RangePos] | None = None,
     ) -> None:
-        pos = self.positions.pop(sym)
+        target_dict = self.positions if pdict is None else pdict
+        pos = target_dict.pop(sym)
         raw_pnl = pos.side * pos.qty * (fill_px - pos.entry_price)
         fee_rate = self.maker_fee if is_maker else self.perp_fee
         fee = pos.qty * fill_px * fee_rate
@@ -630,34 +1036,101 @@ class _RangeGridSleeve:
             )
         )
 
+    def _fill_pending_grid_intrabar(
+        self,
+        bar: int,
+        klines: dict[str, dict[str, list[float]]],
+    ) -> set[str]:
+        """Fill resting grid limit orders and return symbols filled on `bar`."""
+        if not self.pending_orders:
+            return set()
+        filled_now: set[str] = set()
+        for sym in list(self.pending_orders.keys()):
+            po = self.pending_orders[sym]
+            if bar <= po.created_bar:
+                continue
+            if bar > po.expires_bar or sym in self.positions:
+                self.pending_orders.pop(sym, None)
+                continue
+            h = klines[sym]["high"][bar]
+            l = klines[sym]["low"][bar]
+            o = klines[sym]["open"][bar]
+            touched = (l <= po.limit_price) if po.side == 1 else (h >= po.limit_price)
+            if not touched:
+                continue
+            self.pending_orders.pop(sym, None)
+            if len(self.positions) >= 2:
+                continue
+            ep = min(o, po.limit_price) if po.side == 1 else max(o, po.limit_price)
+            fee = po.notional * self.maker_fee
+            if fee >= self.cash:
+                continue
+            qty = po.notional / ep
+            stop_px = max(ep - self.p.grid_atr_stop * po.signal_atr, ep * 0.85) if po.side == 1 else ep + self.p.grid_atr_stop * po.signal_atr
+            self.cash -= fee
+            self.fees_paid += fee
+            self.positions[sym] = _RangePos(
+                symbol=sym,
+                side=po.side,
+                qty=qty,
+                entry_price=ep,
+                entry_bar=bar,
+                entry_fee=fee,
+                stop_price=stop_px,
+                tp_price=po.tp_price,
+            )
+            filled_now.add(sym)
+        return filled_now
+
     def step_intrabar(
         self,
         bar: int,
         timestamps: list[int],
         klines: dict[str, dict[str, list[float]]],
     ) -> None:
+        filled_now = self._fill_pending_grid_intrabar(bar, klines)
         for sym in list(self.positions.keys()):
             pos = self.positions[sym]
             o = klines[sym]["open"][bar]
             h = klines[sym]["high"][bar]
             l = klines[sym]["low"][bar]
             c = klines[sym]["close"][bar]
+            just_filled = sym in filled_now
 
-            # Strict conservative order: STOP_LOSS checked BEFORE TAKE_PROFIT!
+            # Strict conservative order: STOP_LOSS checked BEFORE TAKE_PROFIT,
+            # and never allow same-bar TAKE_PROFIT on the limit-fill bar (unknown H/L sequence).
             if pos.side == 1:
                 if l <= pos.stop_price:
                     self._close_pos(sym, min(o, pos.stop_price) * (1.0 - self.slip), bar, timestamps[bar], timestamps, "STOP_LOSS", False)
-                elif h >= pos.tp_price:
+                elif (not just_filled) and h >= pos.tp_price:
                     self._close_pos(sym, max(o, pos.tp_price), bar, timestamps[bar], timestamps, "TAKE_PROFIT", True)
                 elif bar - pos.entry_bar >= 36:
                     self._close_pos(sym, c * (1.0 - self.slip), bar, timestamps[bar], timestamps, "TIME_STOP", False)
             else:
                 if h >= pos.stop_price:
                     self._close_pos(sym, max(o, pos.stop_price) * (1.0 + self.slip), bar, timestamps[bar], timestamps, "STOP_LOSS", False)
-                elif l <= pos.tp_price:
+                elif (not just_filled) and l <= pos.tp_price:
                     self._close_pos(sym, min(o, pos.tp_price), bar, timestamps[bar], timestamps, "TAKE_PROFIT", True)
                 elif bar - pos.entry_bar >= 36:
                     self._close_pos(sym, c * (1.0 + self.slip), bar, timestamps[bar], timestamps, "TIME_STOP", False)
+
+        # Manage Cross-Sectional L/S positions (stop loss or scheduled rebalance hold horizon)
+        for sym in list(self.xs_positions.keys()):
+            pos = self.xs_positions[sym]
+            o = klines[sym]["open"][bar]
+            h = klines[sym]["high"][bar]
+            l = klines[sym]["low"][bar]
+            c = klines[sym]["close"][bar]
+            if pos.side == 1:
+                if l <= pos.stop_price:
+                    self._close_pos(sym, min(o, pos.stop_price) * (1.0 - self.slip), bar, timestamps[bar], timestamps, "XS_STOP", False, self.xs_positions)
+                elif bar - pos.entry_bar >= self.p.xs_ls_hold_bars:
+                    self._close_pos(sym, c * (1.0 - self.slip), bar, timestamps[bar], timestamps, "XS_REBAL", False, self.xs_positions)
+            else:
+                if h >= pos.stop_price:
+                    self._close_pos(sym, max(o, pos.stop_price) * (1.0 + self.slip), bar, timestamps[bar], timestamps, "XS_STOP", False, self.xs_positions)
+                elif bar - pos.entry_bar >= self.p.xs_ls_hold_bars:
+                    self._close_pos(sym, c * (1.0 + self.slip), bar, timestamps[bar], timestamps, "XS_REBAL", False, self.xs_positions)
 
     def step_signals(
         self,
@@ -667,22 +1140,137 @@ class _RangeGridSleeve:
         klines: dict[str, dict[str, list[float]]],
         ind: dict[str, dict[str, list[float | None]]],
     ) -> None:
-        if bar >= n_bars - 6 or len(self.positions) >= 2:
+        if bar >= n_bars - 6:
             return
-        btc_dx = ind["BTCUSDT"]["adx"][bar]
-        if btc_dx is None or btc_dx >= self.p.grid_btc_adx_max:
-            return
-
         sl_eq = self.equity(bar, klines)
         if sl_eq <= 10.0:
             return
 
+        # Cross-Sectional Long/Short relative-strength engine when idle (V2.2 equal-weight or V2.3 vol-neutral)
+        if self.p.xs_ls_enabled and not self.xs_positions and (bar % 6 == 0):
+            snaps_xs: dict[str, dict[str, Any]] = {}
+            for sym in self.universe:
+                if sym not in klines or sym in self.positions or sym in self.pending_orders:
+                    continue
+                c = klines[sym]["close"][bar]
+                e60 = ind[sym]["ema60"][bar]
+                vol = ind[sym]["vol"][bar]
+                cur_atr = ind[sym]["atr"][bar]
+                prev_c14 = klines[sym]["close"][bar - 84]
+                prev_c7 = klines[sym]["close"][bar - 42] if bar >= 42 else prev_c14
+                if None in (e60, vol, cur_atr) or prev_c14 <= 0 or prev_c7 <= 0:
+                    continue
+                snaps_xs[sym] = {
+                    "close": c,
+                    "ema60": e60,
+                    "vol": vol,
+                    "atr": cur_atr,
+                    "ret_14d": (c / prev_c14) - 1.0,
+                    "ret_7d": (c / prev_c7) - 1.0,
+                }
+            if self.p.xs_ls_vol_neutral or self.p.xs_ls_blend_7d14d:
+                pair_v23 = select_vol_neutral_xs_ls_pair(
+                    snaps_xs,
+                    list(snaps_xs.keys()),
+                    min_score_spread=self.p.xs_ls_min_spread,
+                    blend_7d_14d=self.p.xs_ls_blend_7d14d,
+                    vol_neutral=self.p.xs_ls_vol_neutral,
+                )
+                if pair_v23 is not None:
+                    l_sym, s_sym, _, w_l, w_s = pair_v23
+                    tot_pair_not = sl_eq * (2.0 * self.p.xs_ls_notional_frac) * scale_factor
+                    n_l = tot_pair_not * w_l
+                    n_s = tot_pair_not * w_s
+                    if (
+                        n_l >= PERP_MIN_NOTIONAL.get(l_sym, 10.0)
+                        and n_s >= PERP_MIN_NOTIONAL.get(s_sym, 10.0)
+                        and (self.open_notional(bar, klines) + n_l + n_s) <= sl_eq * 1.60
+                    ):
+                        for sym_leg, side_leg, leg_n in ((l_sym, 1, n_l), (s_sym, -1, n_s)):
+                            c_leg = klines[sym_leg]["close"][bar]
+                            atr_leg = float(ind[sym_leg]["atr"][bar] or c_leg * 0.03)
+                            ep = c_leg * (1.0 + self.slip * side_leg)
+                            fee = leg_n * self.perp_fee
+                            if fee >= self.cash:
+                                continue
+                            self.cash -= fee
+                            self.fees_paid += fee
+                            stop_px = (
+                                max(ep - self.p.xs_ls_stop_atr * atr_leg, ep * 0.88)
+                                if side_leg == 1
+                                else ep + self.p.xs_ls_stop_atr * atr_leg
+                            )
+                            self.xs_positions[sym_leg] = _RangePos(
+                                symbol=sym_leg,
+                                side=side_leg,
+                                qty=leg_n / ep,
+                                entry_price=ep,
+                                entry_bar=bar,
+                                entry_fee=fee,
+                                stop_price=stop_px,
+                                tp_price=ep,
+                            )
+            else:
+                pair = select_cross_sectional_ls_pair(
+                    snaps_xs,
+                    list(snaps_xs.keys()),
+                    min_score_spread=self.p.xs_ls_min_spread,
+                )
+                if pair is not None:
+                    l_sym, s_sym, _ = pair
+                    leg_notional = sl_eq * self.p.xs_ls_notional_frac * scale_factor
+                    if (
+                        leg_notional >= PERP_MIN_NOTIONAL.get(l_sym, 10.0)
+                        and leg_notional >= PERP_MIN_NOTIONAL.get(s_sym, 10.0)
+                        and (self.open_notional(bar, klines) + 2.0 * leg_notional) <= sl_eq * 1.60
+                    ):
+                        for sym_leg, side_leg in ((l_sym, 1), (s_sym, -1)):
+                            c_leg = klines[sym_leg]["close"][bar]
+                            atr_leg = float(ind[sym_leg]["atr"][bar] or c_leg * 0.03)
+                            ep = c_leg * (1.0 + self.slip * side_leg)
+                            fee = leg_notional * self.perp_fee
+                            if fee >= self.cash:
+                                continue
+                            self.cash -= fee
+                            self.fees_paid += fee
+                            stop_px = (
+                                max(ep - self.p.xs_ls_stop_atr * atr_leg, ep * 0.88)
+                                if side_leg == 1
+                                else ep + self.p.xs_ls_stop_atr * atr_leg
+                            )
+                            self.xs_positions[sym_leg] = _RangePos(
+                                symbol=sym_leg,
+                                side=side_leg,
+                                qty=leg_notional / ep,
+                                entry_price=ep,
+                                entry_bar=bar,
+                                entry_fee=fee,
+                                stop_price=stop_px,
+                                tp_price=ep,
+                            )
+
+        if not self.p.grid_classic_enabled:
+            return
+        if len(self.positions) + len(self.pending_orders) >= 2:
+            return
+        btc_dx = ind["BTCUSDT"]["adx"][bar]
+        if btc_dx is None or btc_dx >= self.p.grid_btc_adx_max:
+            return
+        btc_e60 = ind["BTCUSDT"]["ema60"][bar]
+        btc_e300 = ind["BTCUSDT"]["ema300"][bar]
+        btc_snap = {
+            "close": klines["BTCUSDT"]["close"][bar],
+            "ema60": btc_e60 if btc_e60 is not None else klines["BTCUSDT"]["close"][bar],
+            "ema300": btc_e300 if btc_e300 is not None else klines["BTCUSDT"]["close"][bar],
+        }
+
         for sym in self.universe:
-            if sym not in klines or sym in self.positions or len(self.positions) >= 2:
+            if sym not in klines or sym in self.positions or sym in self.pending_orders or sym in self.xs_positions or (len(self.positions) + len(self.pending_orders)) >= 2:
                 continue
             dx = ind[sym]["adx"][bar]
             cur_rsi = ind[sym]["rsi"][bar]
             e20 = ind[sym]["ema20"][bar]
+            e60 = ind[sym]["ema60"][bar]
             e300 = ind[sym]["ema300"][bar]
             cur_atr = ind[sym]["atr"][bar]
             c = klines[sym]["close"][bar]
@@ -698,6 +1286,10 @@ class _RangeGridSleeve:
                 side = -1
             if side == 0:
                 continue
+            if self.p.grid_trend_guard:
+                coin_snap = {"close": c, "ema60": e60 if e60 is not None else c, "ema300": e300}
+                if not grid_trend_guard_allows(side, coin_snap, btc_snap):
+                    continue
 
             notional = sl_eq * 0.50 * scale_factor
             min_not = PERP_MIN_NOTIONAL.get(sym, 10.0)
@@ -706,6 +1298,22 @@ class _RangeGridSleeve:
                     notional = 20.5
                 else:
                     continue
+
+            if self.p.grid_maker_entry:
+                limit_px = c * (1.0 - 0.0015) if side == 1 else c * (1.0 + 0.0015)
+                if (side == 1 and e20 <= limit_px * 1.003) or (side == -1 and e20 >= limit_px * 0.997):
+                    continue
+                self.pending_orders[sym] = _PendingGridOrder(
+                    symbol=sym,
+                    side=side,
+                    notional=notional,
+                    limit_price=limit_px,
+                    created_bar=bar,
+                    expires_bar=bar + self.p.grid_maker_ttl_bars,
+                    signal_atr=cur_atr,
+                    tp_price=e20,
+                )
+                continue
 
             ep = c * (1.0 + self.slip * side)
             qty = notional / ep
@@ -732,10 +1340,15 @@ class _RangeGridSleeve:
     def liquidate_all(
         self, bar: int, timestamps: list[int], klines: dict[str, dict[str, list[float]]], reason: str
     ) -> None:
+        self.pending_orders.clear()
         for sym in list(self.positions.keys()):
             pos = self.positions[sym]
             fill = klines[sym]["close"][bar] * (1.0 - self.slip * pos.side)
             self._close_pos(sym, fill, bar, timestamps[bar], timestamps, reason, False)
+        for sym in list(self.xs_positions.keys()):
+            pos = self.xs_positions[sym]
+            fill = klines[sym]["close"][bar] * (1.0 - self.slip * pos.side)
+            self._close_pos(sym, fill, bar, timestamps[bar], timestamps, reason, False, self.xs_positions)
 
 
 class _FundingArbSleeve:
@@ -772,7 +1385,7 @@ class _FundingArbSleeve:
     def settle_funding(self, sym: str, rate: float, bar: int, klines: dict[str, dict[str, list[float]]]) -> None:
         if self.arb_pos is None or self.arb_pos.symbol != sym:
             return
-        cf = self.arb_pos.qty * klines[sym]["close"][bar] * rate
+        cf = self.arb_pos.qty * klines[sym]["open"][bar] * rate
         self.cash += cf
         self.arb_pos.funding_pnl += cf
         self.funding_net += cf
@@ -1007,6 +1620,7 @@ def _run_v2_engine(
     enable_rebalance: bool = True,
     enable_cb: bool = True,
     params: V2Params | None = None,
+    precomputed_ind: dict[str, dict[str, list[float | None]]] | None = None,
 ) -> V2BacktestResult:
     """Internal unified runner supporting both full 4-sleeve portfolio and single-sleeve runs."""
     n_bars = len(timestamps)
@@ -1014,7 +1628,7 @@ def _run_v2_engine(
         raise ValueError(f"Insufficient bars ({n_bars}) for start_bar={start_bar}")
 
     p = params or V2Params()
-    ind = precompute_indicators(aligned_klines)
+    ind = precomputed_ind if precomputed_ind is not None else precompute_indicators(aligned_klines)
     funding_ptr: dict[str, int] = {}
     t0 = timestamps[start_bar]
     for sym in aligned_klines:
@@ -1042,14 +1656,8 @@ def _run_v2_engine(
     for i in range(start_bar, n_bars):
         bar_ts = timestamps[i]
 
-        if i > start_bar:
-            if weights["SPOT_CORE"] > 0:
-                spot_sl.step_intrabar(i, timestamps, aligned_klines, ind)
-            if weights["FUTURES_TREND"] > 0:
-                fut_sl.step_intrabar(i, timestamps, aligned_klines, ind)
-            if weights["RANGE_GRID"] > 0:
-                rng_sl.step_intrabar(i, timestamps, aligned_klines)
-
+        # 1. Chronological order: funding timestamps <= bar open_time occur at bar open,
+        #    BEFORE intrabar price action [open_time, open_time + 4h).
         for sym in aligned_klines:
             events = funding_by_symbol.get(sym, [])
             ptr = funding_ptr[sym]
@@ -1063,6 +1671,18 @@ def _run_v2_engine(
                     arb_sl.settle_funding(sym, rate, i, aligned_klines)
                 ptr += 1
             funding_ptr[sym] = ptr
+            if p.fut_funding_crowd_strength > 0.0 and ptr > 0:
+                recent_f = [r for _, r in events[max(0, ptr - 21) : ptr]]
+                if recent_f:
+                    fut_sl.funding_7d_ann_by_sym[sym] = (sum(recent_f) / len(recent_f)) * FUNDING_PERIODS_PER_YEAR
+
+        if i > start_bar:
+            if weights["SPOT_CORE"] > 0:
+                spot_sl.step_intrabar(i, timestamps, aligned_klines, ind)
+            if weights["FUTURES_TREND"] > 0:
+                fut_sl.step_intrabar(i, timestamps, aligned_klines, ind)
+            if weights["RANGE_GRID"] > 0:
+                rng_sl.step_intrabar(i, timestamps, aligned_klines)
 
         cur_ym = datetime.fromtimestamp(bar_ts / 1000, tz=timezone.utc).strftime("%Y-%m")
         if enable_rebalance and cur_ym != prev_ym and i < n_bars - 1:
@@ -1211,8 +1831,65 @@ def run_v2_portfolio(
     name: str = "V2-PORT-140",
     label: str = "4-Sleeve Goal-Decomposed Portfolio",
     params: V2Params | None = None,
+    precomputed_ind: dict[str, dict[str, list[float | None]]] | None = None,
 ) -> V2BacktestResult:
     w = dict(weights or DEFAULT_SLEEVE_WEIGHTS)
     if abs(sum(w.values()) - 1.0) > 1e-6:
         raise ValueError(f"Sleeve weights must sum to 1.0, got {sum(w.values())}")
-    return _run_v2_engine(name, label, timestamps, aligned_klines, funding_by_symbol, w, start_bar, initial_capital, True, True, params)
+    return _run_v2_engine(name, label, timestamps, aligned_klines, funding_by_symbol, w, start_bar, initial_capital, True, True, params, precomputed_ind=precomputed_ind)
+
+
+def run_t3g_portfolio(
+    timestamps: list[int],
+    aligned_klines: dict[str, dict[str, list[float]]],
+    funding_by_symbol: dict[str, list[tuple[int, float]]],
+    weights: dict[str, float] | None = None,
+    start_bar: int = 300,
+    initial_capital: float = 250.54,
+    name: str = "T3G-PORT",
+    label: str = "T3g Live-Parity Portfolio (10/75/15)",
+    params: V2Params | None = None,
+    precomputed_ind: dict[str, dict[str, list[float | None]]] | None = None,
+) -> V2BacktestResult:
+    w = dict(weights or T3G_SLEEVE_WEIGHTS)
+    p = params if params is not None else V2Params.t3g()
+    return run_v2_portfolio(
+        timestamps=timestamps,
+        aligned_klines=aligned_klines,
+        funding_by_symbol=funding_by_symbol,
+        weights=w,
+        start_bar=start_bar,
+        initial_capital=initial_capital,
+        name=name,
+        label=label,
+        params=p,
+        precomputed_ind=precomputed_ind,
+    )
+
+
+def run_v23_portfolio(
+    timestamps: list[int],
+    aligned_klines: dict[str, dict[str, list[float]]],
+    funding_by_symbol: dict[str, list[tuple[int, float]]],
+    weights: dict[str, float] | None = None,
+    start_bar: int = 300,
+    initial_capital: float = 250.54,
+    name: str = "V23-PORT",
+    label: str = "V2.3 Strict-Causal Portfolio (15/65/20 XS_LS_V2)",
+    params: V2Params | None = None,
+    precomputed_ind: dict[str, dict[str, list[float | None]]] | None = None,
+) -> V2BacktestResult:
+    w = dict(weights or V23_SLEEVE_WEIGHTS)
+    p = params if params is not None else V2Params.v23()
+    return run_v2_portfolio(
+        timestamps=timestamps,
+        aligned_klines=aligned_klines,
+        funding_by_symbol=funding_by_symbol,
+        weights=w,
+        start_bar=start_bar,
+        initial_capital=initial_capital,
+        name=name,
+        label=label,
+        params=p,
+        precomputed_ind=precomputed_ind,
+    )

@@ -82,8 +82,8 @@ class MacroCalendar:
         self,
         http_transport: Callable[[str], bytes] | None = None,
         enable_live_fetch: bool = True,
-        warn_before_minutes: float = 120.0,
-        post_event_minutes: float = 30.0,
+        warn_before_minutes: float = 60.0,
+        post_event_minutes: float = 20.0,
         custom_events: list[dict[str, str]] | None = None,
     ) -> None:
         self.http_transport = http_transport

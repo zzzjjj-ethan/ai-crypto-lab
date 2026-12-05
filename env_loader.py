@@ -19,6 +19,7 @@ class RuntimeConfig:
     run_mode: str = "paper"
     live_confirm: str = "NO"
     bot_capital_cap_usdt: float = INITIAL_CAPITAL_USDT
+    allow_compounding: bool = True
     binance_api_key: str = ""
     binance_api_secret: str = ""
     gemini_api_key: str = ""
@@ -39,7 +40,7 @@ class RuntimeConfig:
     enable_maker_first: bool = True
     maker_timeout_sec: float = 12.0
     fut_entry_mode: str = "atr_pullback"
-    fut_pullback_atr_mult: float = 1.0
+    fut_pullback_atr_mult: float = 0.70
     fut_pullback_ttl_sec: float = 86400.0
 
     @property
@@ -125,6 +126,7 @@ def load_runtime_config(env_path: Path | None = None) -> RuntimeConfig:
         run_mode=_get("RUN_MODE", "paper").strip().lower(),
         live_confirm=_get("LIVE_CONFIRM", "NO").strip(),
         bot_capital_cap_usdt=max(_get_float("BOT_CAPITAL_CAP_USDT", INITIAL_CAPITAL_USDT), 10.0),
+        allow_compounding=_get_bool("BOT_ALLOW_COMPOUNDING", True),
         binance_api_key=_get("BINANCE_API_KEY", "").strip(),
         binance_api_secret=_get("BINANCE_API_SECRET", "").strip(),
         gemini_api_key=_get("GEMINI_API_KEY", "").strip(),
@@ -145,6 +147,6 @@ def load_runtime_config(env_path: Path | None = None) -> RuntimeConfig:
         enable_maker_first=_get_bool("ENABLE_MAKER_FIRST", True),
         maker_timeout_sec=max(_get_float("MAKER_TIMEOUT_SEC", 12.0), 1.0),
         fut_entry_mode=(_get("FUT_ENTRY_MODE", "atr_pullback").strip().lower() or "atr_pullback"),
-        fut_pullback_atr_mult=max(_get_float("FUT_PULLBACK_ATR_MULT", 1.0), 0.0),
+        fut_pullback_atr_mult=max(_get_float("FUT_PULLBACK_ATR_MULT", 0.70), 0.0),
         fut_pullback_ttl_sec=max(_get_float("FUT_PULLBACK_TTL_SEC", 86400.0), 60.0),
     )

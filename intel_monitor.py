@@ -318,12 +318,23 @@ class IntelMonitor:
         except Exception:
             pass
 
+    AI_WAKEUP_CATEGORIES: frozenset[str] = frozenset({
+        "BREAKING_NEWS",
+        "MACRO_CALENDAR",
+        "WHALE_INFLOW",
+        "WHALE_OUTFLOW",
+        "MARKET_WHALE_FLOW",
+    })
+
     @staticmethod
     def is_ai_wakeup_configured() -> bool:
         return bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
 
     def trigger_ai_wakeup(self, event_dict: dict[str, Any]) -> tuple[bool, str]:
-        """Immediately wake Antigravity AI Committee outside the 1H schedule for critical events."""
+        """Immediately wake AI Committee outside the schedule for high-signal critical events only."""
+        cat = str(event_dict.get("category") or "").upper().strip()
+        if cat and cat not in self.AI_WAKEUP_CATEGORIES:
+            return False, f"非交易信号事件不触发 AI 唤醒 ({cat})"
         bucket = f"{event_dict.get('category')}:{event_dict.get('symbol')}"
         now_ts = time.time()
         with self._lock:
@@ -405,7 +416,7 @@ class IntelMonitor:
         for ev in events:
             d = ev.to_dict()
             ai_woken = False
-            if ev.severity == "CRITICAL":
+            if ev.severity == "CRITICAL" and ev.category in self.AI_WAKEUP_CATEGORIES:
                 ai_woken, _ = self.trigger_ai_wakeup(d)
                 d["ai_triggered"] = ai_woken
             self._persist_event(d)
